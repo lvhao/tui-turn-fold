@@ -1,0 +1,39 @@
+{
+  "name": "pi-turn-fold",
+  "version": "0.1.0",
+  "description": "Fold a pi turn's thinking and tool calls into one Claude Code-style line; click or ctrl+o to expand.",
+  "type": "module",
+  "keywords": [
+    "pi-package",
+    "pi",
+    "pi-extension",
+    "tui",
+    "transcript",
+    "claude-code"
+  ],
+  "license": "MIT",
+  "author": "lvhao",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/lvhao/turn-fold.git"
+  },
+  "homepage": "https://github.com/lvhao/turn-fold#readme",
+  "bugs": {
+    "url": "https://github.com/lvhao/turn-fold/issues"
+  },
+  "files": [
+    "src",
+    "README.md",
+    "LICENSE"
+  ],
+  "scripts": {
+    "test": "bun test"
+  },
+  "peerDependencies": {
+    "@earendil-works/pi-coding-agent": "*",
+    "@earendil-works/pi-tui": "*"
+  },
+  "pi": {
+    "extensions": ["./src/index.ts"]
+  }
+}

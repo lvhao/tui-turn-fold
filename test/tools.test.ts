@@ -1,0 +1,122 @@
+import { describe, expect, test } from "bun:test";
+import {
+  callLabel,
+  cleanLine,
+  displayName,
+  isKnownTool,
+  isReadOnlyTool,
+  kindOf,
+  mcpLabel,
+  presentVerb,
+  resultPreview,
+  resultText,
+  shortLabel,
+  shortPath,
+  shouldSummarize,
+} from "../src/tools.ts";
+
+describe("tool catalog", () => {
+  test("knows which tools are exploration", () => {
+    expect(isReadOnlyTool("read")).toBe(true);
+    expect(isReadOnlyTool("grep")).toBe(true);
+    expect(isReadOnlyTool("find")).toBe(true);
+    expect(isReadOnlyTool("ls")).toBe(true);
+    expect(isReadOnlyTool("bash")).toBe(false);
+    expect(isReadOnlyTool("edit")).toBe(false);
+  });
+
+  test("smart mode folds exploration only; compact folds everything", () => {
+    expect(shouldSummarize("read", "smart")).toBe(true);
+    expect(shouldSummarize("ls", "smart")).toBe(true);
+    expect(shouldSummarize("bash", "smart")).toBe(false);
+    expect(shouldSummarize("edit", "smart")).toBe(false);
+    expect(shouldSummarize("bash", "compact")).toBe(true);
+    expect(shouldSummarize("read", "off")).toBe(false);
+  });
+
+  test("known tools cover the catalog and MCP", () => {
+    expect(isKnownTool("read")).toBe(true);
+    expect(isKnownTool("apply_patch")).toBe(true);
+    expect(isKnownTool("mcp__github__search")).toBe(true);
+    expect(isKnownTool("todo")).toBe(false);
+  });
+
+  test("classifies kinds", () => {
+    expect(kindOf("edit")).toBe("edit");
+    expect(kindOf("write")).toBe("edit");
+    expect(kindOf("apply_patch")).toBe("edit");
+    expect(kindOf("grep")).toBe("search");
+    expect(kindOf("find")).toBe("search");
+    expect(kindOf("read")).toBe("read");
+    expect(kindOf("ls")).toBe("list");
+    expect(kindOf("bash")).toBe("bash");
+    expect(kindOf("subagent")).toBe("agent");
+    expect(kindOf("task")).toBe("agent");
+    expect(kindOf("mcp__fs__read")).toBe("mcp");
+    expect(kindOf("todo")).toBe("other");
+  });
+
+  test("display names and MCP labels", () => {
+    expect(displayName("edit")).toBe("Update");
+    expect(displayName("web_search")).toBe("WebSearch");
+    expect(displayName("fetch_content")).toBe("WebFetch");
+    expect(displayName("apply_patch")).toBe("Patch");
+    expect(displayName("todo")).toBe("Todo");
+    expect(mcpLabel("mcp__github__search_repos")).toBe("github · search_repos");
+    expect(mcpLabel("mcp__fs__read")).toBe("fs · read");
+    expect(mcpLabel("plain")).toBe("plain");
+  });
+
+  test("present-tense verbs for the status bar", () => {
+    expect(presentVerb("read")).toBe("Reading");
+    expect(presentVerb("grep")).toBe("Searching for");
+    expect(presentVerb("ls")).toBe("Listing");
+    expect(presentVerb("edit")).toBe("Updating");
+    expect(presentVerb("write")).toBe("Writing");
+    expect(presentVerb("bash")).toBe("Running");
+    expect(presentVerb("subagent")).toBe("Running agent");
+    expect(presentVerb("mcp__fs__read")).toBe("Calling");
+  });
+
+  test("call labels pick the useful argument", () => {
+    expect(callLabel("read", { path: "/repo/src/a.ts" })).toBe("/repo/src/a.ts");
+    expect(callLabel("read", { file_path: "src/b.ts" })).toBe("src/b.ts");
+    expect(callLabel("edit", { path: "/repo/src/a.ts" })).toBe("/repo/src/a.ts");
+    expect(callLabel("bash", { command: "npm test\nmore" })).toBe("npm test more");
+    expect(callLabel("grep", { pattern: "TODO" })).toBe("TODO");
+    expect(callLabel("find", { pattern: "*.ts" })).toBe("*.ts");
+    expect(callLabel("ls", { path: "/repo/src" })).toBe("/repo/src");
+    expect(callLabel("subagent", { description: "review auth" })).toBe("review auth");
+    expect(callLabel("web_search", { query: "pi tui" })).toBe("pi tui");
+    expect(callLabel("fetch_content", { url: "https://example.com" })).toBe(
+      "https://example.com",
+    );
+    expect(callLabel("mcp__github__search", { query: "repo" })).toBe("repo");
+  });
+
+  test("cleanLine removes ANSI and collapses whitespace", () => {
+    expect(cleanLine("\x1b[31mred\x1b[0m\nnext\tline")).toBe("red next line");
+  });
+
+  test("result text handles strings and content blocks", () => {
+    expect(resultText("raw")).toBe("raw");
+    expect(
+      resultText({
+        content: [
+          { type: "text", text: "a" },
+          { type: "text", text: "b" },
+        ],
+      }),
+    ).toBe("a\nb");
+    expect(resultPreview({ content: [{ type: "text", text: "\n  first  \nsecond" }] })).toBe(
+      "first",
+    );
+  });
+
+  test("shortens paths but leaves commands intact", () => {
+    expect(shortPath("/repo/src/a.ts", "/repo")).toBe("src/a.ts");
+    expect(shortPath("/other/a.ts", "/repo")).toBe("/other/a.ts");
+    expect(shortLabel("read", "/repo/src/a.ts", "/repo")).toBe("src/a.ts");
+    expect(shortLabel("bash", "/repo/src/a.ts", "/repo")).toBe("/repo/src/a.ts");
+  });
+});
