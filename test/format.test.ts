@@ -1,18 +1,23 @@
 import { describe, expect, test } from "bun:test";
 import {
   BULLET,
+  formatActionRows,
+  formatClock,
   formatDuration,
-  formatDurationLine,
   formatExpandedLines,
-  formatSummaryLine,
   formatThinking,
   formatToolCall,
   formatToolResult,
+  formatTurnLine,
+  pastVerbFor,
+  presentVerbFor,
+  startsBlock,
   summaryParts,
-  thinkingPhase,
   type SegmentView,
   type Style,
 } from "../src/format.ts";
+
+const R = "  ⎿ \u00a0";
 
 const style: Style = {
   fg(_color: string, text: string) {
@@ -40,7 +45,7 @@ function view(overrides: Partial<SegmentView> = {}): SegmentView {
   };
 }
 
-describe("durations and thinking phases", () => {
+describe("durations and thinking", () => {
   test("formats durations", () => {
     expect(formatDuration(400)).toBe("400ms");
     expect(formatDuration(4000)).toBe("4s");
@@ -49,37 +54,12 @@ describe("durations and thinking phases", () => {
     expect(formatDuration(3_600_000)).toBe("1h");
   });
 
-  test("uses Claude Code's long-thinking phases", () => {
-    expect(thinkingPhase(5000)).toBe("Thinking");
-    expect(thinkingPhase(12000)).toBe("Still thinking");
-    expect(thinkingPhase(25000)).toBe("Thinking more");
-    expect(thinkingPhase(35000)).toBe("Almost done thinking");
-    expect(thinkingPhase(50000)).toBe("Deep in thought");
-  });
-
-  test("formats thinking labels", () => {
-    expect(
-      formatThinking(
-        view({ thinkingMs: 4000, thoughts: ["look"], thinkingActive: false }),
-        true,
-        style,
-      ),
-    ).toBe("Thought for 4s");
-    expect(
-      formatThinking(
-        view({ thinkingMs: 4000, thinkingActive: true, thinkingSegmentMs: 4000 }),
-        true,
-        style,
-      ),
-    ).toBe("Thinking for 4s");
-    expect(
-      formatThinking(
-        view({ thinkingMs: 12000, thinkingActive: true, thinkingSegmentMs: 12000 }),
-        true,
-        style,
-      ),
-    ).toBe("still thinking");
-    expect(formatThinking(view({ thoughts: ["x"] }), false, style)).toBe("Thought for 1s");
+  test("formats the settled thinking label only", () => {
+    expect(formatThinking(view({ thinkingMs: 4000, thoughts: ["look"] }), style)).toBe("Thought for 4s");
+    // The live bar stays a stopwatch: the bar's clock already says it is working.
+    expect(formatThinking(view({ thinkingMs: 4000, thinkingActive: true, thinkingSegmentMs: 4000 }), style)).toBe("Thought for 4s");
+    expect(formatThinking(view({ thoughts: ["x"] }), style)).toBe("Thought for 1s");
+    expect(formatThinking(view(), style)).toBeUndefined();
   });
 });
 
@@ -103,6 +83,14 @@ describe("fold summary", () => {
     ]);
   });
 
+  test("a single call is named, not counted", () => {
+    const line = formatTurnLine(
+      view({ id: "t1", settled: true, durationMs: 4000, calls: [{ name: "read", label: "a.ts", folded: true }] }),
+      style,
+    );
+    expect(line).toBe(`✻ ${pastVerbFor("t1")} for 4s · Read a.ts`);
+  });
+
   test("ignores calls that keep their own compact row", () => {
     const parts = summaryParts(
       view({
@@ -114,55 +102,83 @@ describe("fold summary", () => {
       false,
       style,
     );
-    expect(parts).toEqual(["read 1 file"]);
+    expect(parts).toEqual(["Read a.ts"]);
   });
 
-  test("a bash-only view has no summary line", () => {
-    const line = formatSummaryLine(
-      view({ calls: [{ name: "bash", label: "npm test", folded: false }] }),
-      { live: false, expanded: false, style, hint: "ctrl+o to expand" },
+  test("a bash-only turn still gets the bar", () => {
+    const line = formatTurnLine(
+      view({ settled: true, calls: [{ name: "bash", label: "npm test", folded: true }] }),
+      style,
     );
-    expect(line).toBeUndefined();
+    expect(line).toContain("Ran npm test");
   });
 
-  test("renders the bullet, thinking, counts, and hint", () => {
-    const line = formatSummaryLine(
+  test("puts thinking first and capitalizes the body", () => {
+    const line = formatTurnLine(
       view({
-        calls: [{ name: "read", label: "a.ts", folded: true }],
-        thoughts: ["look"],
-        thinkingMs: 4000,
+        id: "t1", settled: true, durationMs: 4000,
+        calls: [{ name: "read", label: "a.ts", folded: true }], thoughts: ["look"], thinkingMs: 4000,
       }),
-      { live: false, expanded: false, style, hint: "ctrl+o to expand" },
+      style,
     );
-    expect(line).toBe(`${BULLET} Thought for 4s, read 1 file (ctrl+o to expand)`);
+    expect(line).toBe(`✻ ${pastVerbFor("t1")} for 4s · Thought for 4s, Read a.ts`);
   });
 
-  test("omits the hint while expanded and adds a live ellipsis", () => {
-    const line = formatSummaryLine(
+  test("the live bar uses present tense and the running call", () => {
+    const line = formatTurnLine(
       view({
-        calls: [{ name: "read", label: "a.ts", folded: true }],
-        live: true,
-        thinkingActive: true,
-        thinkingMs: 4000,
-        thinkingSegmentMs: 4000,
+        id: "t1", durationMs: 4000,
+        running: [{ name: "read", label: "b.ts", folded: true }],
+        thinkingActive: true, thinkingMs: 4000, thinkingSegmentMs: 4000,
       }),
-      { live: true, expanded: true, style, hint: "ctrl+o to expand" },
+      style,
     );
-    expect(line).toContain("Thinking for 4s, reading 1 file…");
-    expect(line).not.toContain("ctrl+o to expand");
+    expect(line).toBe(`✻ ${presentVerbFor("t1")}… (4s) · Reading b.ts`);
   });
 
-  test("counts only folded failures", () => {
-    const line = formatSummaryLine(
+  test("a failed single call says what was attempted", () => {
+    const line = formatTurnLine(
       view({
+        settled: true,
         calls: [
           { name: "read", label: "a.ts", folded: true, error: true },
-          { name: "bash", label: "npm test", folded: false, error: true },
+          { name: "write", label: "b.ts", folded: false, error: true },
         ],
       }),
-      { live: false, expanded: false, style },
+      style,
     );
+    expect(line).toContain("Tried to read a.ts");
     expect(line).toContain("1 failed");
+  });
+
+  test("an aborted turn says so instead of a verb", () => {
+    const line = formatTurnLine(view({ id: "t1", settled: true, aborted: true, durationMs: 3000 }), style);
+    expect(line).toBe("∷ Interrupted after 3s");
+  });
+
+  test("the settled bar ends with the finish time", () => {
+    const line = formatTurnLine(
+      view({
+        id: "t1", settled: true, durationMs: 134000,
+        calls: [{ name: "read", label: "a.ts", folded: true }],
+        endedAt: new Date(2026, 0, 2, 13, 42).getTime(),
+      }),
+      style,
+    );
+    expect(line).toBe(`✻ ${pastVerbFor("t1")} for 2m 14s · Read a.ts · done 1:42 PM`);
+    expect(formatClock(new Date(2026, 0, 2, 9, 5).getTime())).toBe("9:05 AM");
+  });
+
+  test("falls back to ledger stats when no calls were persisted", () => {
+    const line = formatTurnLine(
+      view({
+        id: "t1", settled: true, durationMs: 18000,
+        stats: { updated: 2, commands: 3, read: 4, searches: 1, listed: 0, failed: 1 },
+        endedAt: new Date(2026, 0, 2, 13, 42).getTime(),
+      }),
+      style,
+    );
+    expect(line).toBe(`✻ ${pastVerbFor("t1")} for 18s · 2 files updated, 3 commands, 1 failed · done 1:42 PM`);
   });
 
   test("expanded lines show thoughts and folded calls only", () => {
@@ -188,35 +204,102 @@ describe("fold summary", () => {
     expect(lines.some((line) => line.includes("Bash"))).toBe(false);
   });
 
-  test("renders thinking-only fold with ∴ marker", () => {
-    const line = formatSummaryLine(
+  test("expanded lines render a multi-line thought as separate rows", () => {
+    const lines = formatExpandedLines(view({ thoughts: ["plan\n\nstep two"] }), style);
+    const rows = lines.filter((line) => line.includes("plan") || line.includes("step two"));
+    expect(rows).toHaveLength(2);
+  });
+
+  test("expanded lines put the newest step at the top", () => {
+    const lines = formatExpandedLines(
       view({
-        thoughts: ["plan"],
-        thinkingMs: 4000,
+        thoughts: ["older plan", "newer plan"],
+        calls: [
+          { name: "read", label: "a.ts", folded: true, preview: "a" },
+          { name: "read", label: "b.ts", folded: true, preview: "b" },
+        ],
       }),
-      { live: false, expanded: false, style, hint: "ctrl+o to expand" },
+      style,
     );
-    expect(line).toBe("∴ Thought for 4s (ctrl+o to expand)");
+    const reads = lines.filter((line) => line.includes("Read("));
+    expect(reads[0]).toContain("b.ts");
+    expect(reads[1]).toContain("a.ts");
+    const thoughts = lines.filter((line) => line.includes("plan"));
+    expect(thoughts[0]).toContain("newer plan");
+    expect(thoughts[1]).toContain("older plan");
+  });
+
+  test("expanded lines keep a running tool above finished calls", () => {
+    const lines = formatExpandedLines(
+      view({
+        calls: [{ name: "read", label: "a.ts", folded: true, preview: "a" }],
+        running: [{ name: "bash", label: "npm test", folded: true }],
+      }),
+      style,
+    );
+    const head = lines.findIndex((line) => line.includes("Bash("));
+    const call = lines.findIndex((line) => line.includes("Read("));
+    expect(head).toBeGreaterThanOrEqual(0);
+    expect(head).toBeLessThan(call);
+  });
+
+  test("lists one row per action, with detail held back for the second click", () => {
+    const v = view({ calls: [{ name: "read", label: "a.ts", result: "one\ntwo\nthree" }], thoughts: ["plan"] });
+    const lines = formatExpandedLines(v, style);
+    const rows = formatActionRows(v, style);
+    expect(rows).toHaveLength(2);
+    expect(rows.map((row) => row.label)).toEqual([lines[0]!, lines[lines.length - 1]!]);
+    expect(rows[0].detail.length).toBeGreaterThan(0);
+    expect(rows[0].detail.join("\n")).toContain("three");
+    expect(rows[1].label).toContain("plan");
+    expect(rows[1].detail.join("\n")).toContain("plan");
+  });
+
+  test("caps the thinking an expanded bar prints", () => {
+    const long = Array.from({ length: 45 }, (_, i) => `line ${i}`).join("\n");
+    const wide = "x".repeat(400);
+    const lines = formatExpandedLines(
+      view({ thoughts: [...Array.from({ length: 13 }, (_, i) => `thought ${i}`), long, wide] }),
+      style,
+    );
+    // The newest blocks are kept; the older ones collapse into one marker.
+    expect(lines.some((l) => l.includes("… +3 earlier thoughts"))).toBe(true);
+    expect(lines.some((l) => l.includes("… +5 lines"))).toBe(true);
+    expect(lines.some((l) => l.includes("x".repeat(299)))).toBe(true);
+    expect(lines.every((l) => l.length < 400)).toBe(true);
+  });
+
+  test("knows which markdown blocks a bullet would break", () => {
+    expect(startsBlock("Plain answer.")).toBe(false);
+    expect(startsBlock("\n\n  Plain answer.")).toBe(false);
+    expect(startsBlock("**Bold** answer")).toBe(false);
+    for (const head of ["# Title", "- item", "* item", "1. item", "> quote", "```ts", "~~~", "| a | b |", "---", "<div>", "![img]", "    code"]) {
+      expect(startsBlock(head)).toBe(true);
+    }
+  });
+
+  test("renders a thinking-only turn as part of the bar", () => {
+    const line = formatTurnLine(view({ id: "t1", settled: true, thoughts: ["plan"], thinkingMs: 4000 }), style);
+    expect(line).toBe(`✻ ${pastVerbFor("t1")} for 1ms · Thought for 4s`);
   });
 
   test("ignores unfolded running agents in smart mode", () => {
     const parts = summaryParts(
       view({
         running: [{ name: "subagent", label: "review auth", folded: false }],
-        calls: [{ name: "read", label: "a.ts", folded: true }],
+        calls: [
+          { name: "read", label: "a.ts", folded: true },
+          { name: "read", label: "b.ts", folded: true },
+        ],
       }),
       true,
       style,
     );
-    expect(parts).toEqual(["reading 1 file"]);
+    expect(parts).toEqual(["reading 2 files"]);
   });
 
   test("legacy summaries pass through", () => {
-    const line = formatSummaryLine(view({ summary: "old one-liner" }), {
-      live: false,
-      expanded: false,
-      style,
-    });
+    const line = formatTurnLine(view({ summary: "old one-liner" }), style);
     expect(line).toBe("old one-liner");
   });
 });
@@ -228,7 +311,7 @@ describe("tool rows", () => {
     );
   });
 
-  test("summarizes an edit from its diff", () => {
+  test("summarizes an edit from its diff and numbers the patch", () => {
     const lines = formatToolResult({
       name: "edit",
       result: { details: { diff: "@@ -1 +1 @@\n-old\n+new\n context" } },
@@ -239,26 +322,28 @@ describe("tool rows", () => {
       style,
       cwd: "/repo",
     });
-    expect(lines).toEqual(["  ⎿  Updated src/a.ts (+1 -1)"]);
-  });
-
-  test("expands an edit diff", () => {
-    const lines = formatToolResult({
-      name: "edit",
-      result: { details: { diff: "@@ -1 +1 @@\n-old\n+new" } },
-      args: { path: "/repo/src/a.ts" },
-      isError: false,
-      isPartial: false,
-      expanded: true,
-      style,
-      cwd: "/repo",
-    });
-    expect(lines[0]).toContain("Updated src/a.ts (+1 -1)");
+    expect(lines[0]).toBe(`${R}Added 1 line, removed 1 line`);
     expect(lines.some((line) => line.includes("+new"))).toBe(true);
     expect(lines.some((line) => line.includes("-old"))).toBe(true);
   });
 
-  test("summarizes a write", () => {
+  test("numbers only additions for a new file", () => {
+    const lines = formatToolResult({
+      name: "edit",
+      result: { details: { diff: "@@ -0,0 +1,2 @@\n+one\n+two" } },
+      args: { path: "/repo/src/a.ts" },
+      isError: false,
+      isPartial: false,
+      expanded: false,
+      style,
+      cwd: "/repo",
+    });
+    expect(lines[0]).toBe(`${R}Added 2 lines`);
+    expect(lines[1]).toMatch(/^ {6} +1 \+one$/);
+    expect(lines[2]).toMatch(/^ {6} +2 \+two$/);
+  });
+
+  test("summarizes a write and shows the content", () => {
     const lines = formatToolResult({
       name: "write",
       result: { content: [{ type: "text", text: "Successfully wrote" }] },
@@ -269,7 +354,9 @@ describe("tool rows", () => {
       style,
       cwd: "/repo",
     });
-    expect(lines).toEqual(["  ⎿  Wrote 3 lines to src/a.ts"]);
+    expect(lines).toHaveLength(4);
+    expect(lines[0]).toBe(`${R}Wrote 3 lines to src/a.ts`);
+    expect(lines[3]).toMatch(/^ {6} +3 c$/);
   });
 
   test("summarizes a read", () => {
@@ -283,7 +370,7 @@ describe("tool rows", () => {
       style,
       cwd: "/repo",
     });
-    expect(lines).toEqual(["  ⎿  Read 2 lines"]);
+    expect(lines).toEqual([`${R}Read 2 lines`]);
   });
 
   test("summarizes an ls", () => {
@@ -297,7 +384,7 @@ describe("tool rows", () => {
       style,
       cwd: "/repo",
     });
-    expect(lines).toEqual(["  ⎿  Listed 3 entries"]);
+    expect(lines).toEqual([`${R}Listed 3 entries`]);
   });
 
   test("shows the first bash line, count, and optional duration when collapsed", () => {
@@ -311,7 +398,7 @@ describe("tool rows", () => {
       style,
       cwd: "/repo",
     });
-    expect(lines).toEqual(["  ⎿  PASS 12 tests (+1 more lines)"]);
+    expect(lines).toEqual([`${R}PASS 12 tests (+1 more lines)`]);
 
     const timed = formatToolResult({
       name: "bash",
@@ -324,7 +411,7 @@ describe("tool rows", () => {
       style,
       cwd: "/repo",
     });
-    expect(timed).toEqual(["  ⎿  PASS 12 tests (400ms)"]);
+    expect(timed).toEqual([`${R}PASS 12 tests (400ms)`]);
   });
 
   test("marks a partial result and an error", () => {
@@ -338,7 +425,7 @@ describe("tool rows", () => {
       style,
       cwd: "/repo",
     });
-    expect(partial).toEqual(["  ⎿  running…"]);
+    expect(partial).toEqual([`${R}running…`]);
 
     const failed = formatToolResult({
       name: "bash",
@@ -350,28 +437,58 @@ describe("tool rows", () => {
       style,
       cwd: "/repo",
     });
-    expect(failed).toEqual(["  ⎿  boom"]);
+    expect(failed).toEqual([`${R}boom`]);
   });
 
-  test("formats the post-turn line", () => {
-    expect(formatDurationLine(18000, false, style)).toBe("✻ Worked for 18s");
-    expect(formatDurationLine(3000, true, style)).toBe("✻ Interrupted after 3s");
-  });
-
-  test("the ledger line shows up to three counts and keeps failures", () => {
-    const stats = { updated: 0, commands: 3, read: 12, searches: 2, listed: 0, failed: 1 };
-    expect(formatDurationLine(134000, false, style, stats, "ctrl+o to expand")).toBe(
-      "✻ Worked for 2m 14s · 3 commands · 1 failed · 12 files read (ctrl+o to expand)",
+  test("formats the post-turn bar like Claude Code", () => {
+    expect(formatTurnLine(view({ id: "t1", settled: true, durationMs: 18000 }), style)).toBe(
+      `✻ ${pastVerbFor("t1")} for 18s`,
     );
-    expect(
-      formatDurationLine(1000, false, style, {
-        updated: 1,
-        commands: 1,
-        read: 0,
-        searches: 0,
-        listed: 0,
-        failed: 0,
-      }),
-    ).toBe("✻ Worked for 1s · 1 file updated · 1 command");
+    expect(formatTurnLine(view({ id: "t1", settled: true, durationMs: 134000 }), style)).toBe(
+      `✻ ${pastVerbFor("t1")} for 2m 14s`,
+    );
+  });
+
+  test("expanded rows show the stored result and the expand hint when collapsed", () => {
+    const lines = formatToolResult({
+      name: "write",
+      result: { content: [{ type: "text", text: "ok" }] },
+      args: { path: "/repo/src/a.ts", content: Array.from({ length: 25 }, (_, i) => `line ${i + 1}`).join("\n") },
+      isError: false,
+      isPartial: false,
+      expanded: true,
+      style,
+      cwd: "/repo",
+    });
+    expect(lines[0]).toBe(`${R}Wrote 25 lines to src/a.ts`);
+    expect(lines).toHaveLength(26);
+
+    const collapsed = formatToolResult({
+      name: "bash",
+      result: { content: [{ type: "text", text: "one\ntwo" }] },
+      args: { command: "ls" },
+      isError: false,
+      isPartial: false,
+      expanded: false,
+      style,
+      cwd: "/repo",
+      expandHint: "ctrl+o to expand",
+    });
+    expect(collapsed).toEqual([`${R}one (+1 more lines, ctrl+o to expand)`]);
+  });
+
+  test("an expanded error keeps its message", () => {
+    const lines = formatToolResult({
+      name: "bash",
+      result: { content: [{ type: "text", text: "boom\nstack" }] },
+      args: {},
+      isError: true,
+      isPartial: false,
+      expanded: true,
+      style,
+      cwd: "/repo",
+    });
+    expect(lines[0]).toBe(`${R}boom`);
+    expect(lines[1]).toBe(`     stack`);
   });
 });

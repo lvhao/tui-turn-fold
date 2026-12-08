@@ -8,7 +8,7 @@
  *   tool     - compact tool result rows for a large diff
  */
 import { TurnFoldSession } from "../src/session.ts";
-import { formatExpandedLines, formatSummaryLine, formatToolResult, type Style } from "../src/format.ts";
+import { formatExpandedLines, formatToolResult, formatTurnLine, type Style } from "../src/format.ts";
 
 const style: Style = {
   fg: (_c, t) => t,
@@ -69,6 +69,7 @@ bench("resolve miss ×3 (frame)", 1000, () => {
 
 // --- frame: what durationEntryComponent builds for the expanded duration line
 const view = {
+  id: "bench-turn",
   calls: Array.from({ length: 40 }, (_, i) => ({
     name: "read",
     label: `f${i}.ts`,
@@ -80,13 +81,14 @@ const view = {
   thinkingMs: 4000,
   durationMs: 12000,
   live: false,
+  settled: true,
   thinkingActive: false,
   thinkingSegmentMs: 0,
   running: [],
 };
-bench("frame summary+expand ×3", 2000, () => {
+bench("frame bar+expand ×3", 2000, () => {
   for (let i = 0; i < 3; i++) {
-    formatSummaryLine(view as any, { live: false, expanded: false, style, hint: "ctrl+o" });
+    formatTurnLine(view as any, style);
     formatExpandedLines(view as any, style);
   }
 });

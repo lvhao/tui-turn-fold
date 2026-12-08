@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { BULLET, formatSummaryLine, type Style } from "../src/format.ts";
+import { formatExpandedLines, formatTurnLine, pastVerbFor, type Style } from "../src/format.ts";
 import { TurnFoldSession } from "../src/session.ts";
 import type { FoldMode } from "../src/format.ts";
 
@@ -42,6 +42,32 @@ function makeSession(mode: FoldMode = "smart") {
 }
 
 describe("turn fold session", () => {
+  test("keeps the whole thinking block, not a truncated tail", () => {
+    const h = makeSession("smart");
+    const text = Array.from({ length: 12 }, (_, i) => `line ${i + 1} ${"x".repeat(300)}`).join("\n");
+    h.session.startUserMessage();
+    h.session.startAssistantMessage(10);
+    h.session.updateAssistantMessage(10, [{ type: "thinking", thinking: text }]);
+    h.advance(2000);
+    h.session.endAssistantMessage(10, [{ type: "thinking", thinking: text }]);
+    h.entries.push({ type: "message", message: { role: "assistant", timestamp: 10, content: [{ type: "thinking", thinking: text }] } });
+    h.session.settle(false);
+
+    const final = h.of("turn-fold-final")[0].data;
+    expect(final.thoughts).toBeUndefined();
+    expect(final.msgs).toEqual([10]);
+
+    const resumed = new TurnFoldSession({
+      appendEntry: () => {},
+      getEntries: () => h.entries,
+      now: () => 2_000_000,
+      nextId: () => "x",
+      cwd: () => "/repo",
+      mode: "smart",
+    });
+    expect(resumed.resolve(final.id)?.thoughts).toEqual([text]);
+  });
+
   test("folds a smart read turn into a final and a duration ledger line", () => {
     const h = makeSession("smart");
     h.session.startUserMessage();
@@ -63,8 +89,8 @@ describe("turn fold session", () => {
     );
     h.session.settle(false);
 
-    // The live scrollback fold is gone; only the settled ledger line remains.
-    expect(h.of("turn-fold-summary")).toHaveLength(0);
+    // The summary entry is placed during the turn but stays invisible until it settles.
+    expect(h.of("turn-fold-summary")).toHaveLength(1);
     const finals = h.of("turn-fold-final");
     const durations = h.of("turn-fold-duration");
     expect(finals).toHaveLength(1);
@@ -80,23 +106,23 @@ describe("turn fold session", () => {
       ms: 200,
       preview: "line1",
     });
-    expect(final.thoughts).toEqual(["look", "closer"]);
+    expect(final.thoughts).toBeUndefined();
+    expect(final.msgs).toEqual([10]);
     expect(final.thinkingMs).toBe(4000);
+    // Tool payloads stay in the session messages, not in the fold entry.
+    expect(final.calls[0].result).toBeUndefined();
+    expect(final.calls[0].args).toBeUndefined();
 
     const view = h.session.resolve(final.id);
     expect(view?.live).toBe(false);
     expect(view?.calls[0].preview).toBe("line1");
 
-    const line = formatSummaryLine(view!, {
-      live: false,
-      expanded: false,
-      style,
-      hint: "ctrl+o to expand",
-    });
-    expect(line).toBe(`${BULLET} Thought for 4s, read 1 file (ctrl+o to expand)`);
+    const line = formatTurnLine(view!, style)!;
+    expect(line).toStartWith(`✻ ${pastVerbFor("id1")} for 4s · Thought for 4s, Read `);
+    expect(line).toContain("done ");
   });
 
-  test("smart mode keeps a bash-only turn out of the fold", () => {
+  test("smart mode folds a bash-only turn like Claude Code", () => {
     const h = makeSession("smart");
     h.session.startUserMessage();
     h.session.startAssistantMessage(10);
@@ -104,40 +130,148 @@ describe("turn fold session", () => {
       { type: "toolCall", id: "b1", name: "bash", arguments: { command: "npm test" } },
     ]);
     h.session.toolStart("b1", "bash", { command: "npm test" });
-    expect(h.session.status()).toMatchObject({
-      kind: "tool",
-      name: "bash",
-      label: "npm test",
-    });
+    expect(h.session.status()).toMatchObject({ id: "id1", elapsedMs: 0, thinkingMs: 0 });
 
     h.advance(100);
     h.session.toolEnd("b1", "bash", { content: [{ type: "text", text: "PASS" }] }, false, 100);
     h.session.settle(false);
 
-    expect(h.of("turn-fold-summary")).toHaveLength(0);
-    expect(h.of("turn-fold-final")).toHaveLength(0);
+    expect(h.of("turn-fold-summary")).toHaveLength(1);
+    const final = h.of("turn-fold-final")[0].data;
+    expect(final.calls[0]).toMatchObject({ name: "bash", folded: true });
     const duration = h.of("turn-fold-duration")[0].data;
     expect(duration.stats).toMatchObject({ commands: 1, failed: 0 });
-    // No detail entry exists, so the ledger line must not offer an empty fold.
-    expect(h.session.resolve(duration.id)).toBeUndefined();
+    const view = h.session.resolve(duration.id)!;
+    expect(h.session.hasSummary(duration.id)).toBe(true);
+    expect(formatTurnLine(view, style)).toContain("Ran npm test");
   });
 
-  test("a closed action-only turn never advertises an empty fold", () => {
+  test("an expanded fold renders the stored tool result", () => {
     const h = makeSession("smart");
     h.session.startUserMessage();
     h.session.startAssistantMessage(10);
     h.session.endAssistantMessage(10, [
-      { type: "toolCall", id: "b1", name: "bash", arguments: { command: "bun test" } },
+      { type: "toolCall", id: "t1", name: "read", arguments: { path: "/repo/src/a.ts" } },
     ]);
-    h.session.toolStart("b1", "bash", { command: "bun test" });
+    h.session.toolStart("t1", "read", { path: "/repo/src/a.ts" });
+    h.session.toolEnd("t1", "read", { content: [{ type: "text", text: "line1\nline2" }] }, false, 20);
+    h.session.settle(false);
+
+    const view = h.session.resolve(h.of("turn-fold-final")[0].data.id)!;
+    const lines = formatExpandedLines(view, style, "/repo");
+    expect(lines.some((line) => line.includes("Read 2 lines"))).toBe(true);
+    expect(lines.some((line) => line.includes("line2"))).toBe(true);
+  });
+
+  test("reload rehydrates tool arguments and results from the session messages", () => {
+    const entries: any[] = [
+      {
+        type: "message",
+        message: {
+          role: "assistant",
+          timestamp: 10,
+          content: [
+            { type: "thinking", thinking: "look" },
+            { type: "toolCall", id: "t1", name: "read", arguments: { path: "/repo/src/a.ts" } },
+          ],
+        },
+      },
+      {
+        type: "message",
+        message: {
+          role: "toolResult",
+          toolCallId: "t1",
+          toolName: "read",
+          content: [{ type: "text", text: "line1\nline2" }],
+          isError: false,
+        },
+      },
+      {
+        type: "custom",
+        customType: "turn-fold-final",
+        data: {
+          v: 3,
+          id: "old",
+          calls: [{ id: "t1", name: "read", label: "src/a.ts", folded: true, preview: "line1" }],
+          thinkingMs: 2000,
+          durationMs: 3000,
+          msgs: [10],
+        },
+      },
+    ];
+    const resumed = new TurnFoldSession({
+      appendEntry: () => {},
+      getEntries: () => entries,
+      now: () => 2_000_000,
+      nextId: () => "x",
+      cwd: () => "/repo",
+      mode: "smart",
+    });
+
+    const view = resumed.resolve("old")!;
+    expect(view.thoughts).toEqual(["look"]);
+    expect(view.calls[0].args).toMatchObject({ path: "/repo/src/a.ts" });
+    expect(view.calls[0].result).toMatchObject({ toolCallId: "t1" });
+    expect(formatExpandedLines(view, style, "/repo").some((line) => line.includes("line2"))).toBe(true);
+  });
+
+  test("a final indexed after its messages still rehydrates from them", () => {
+    const entries: any[] = [
+      {
+        type: "message",
+        message: {
+          role: "assistant", timestamp: 10,
+          content: [
+            { type: "thinking", thinking: "look" },
+            { type: "toolCall", id: "t1", name: "read", arguments: { path: "/repo/src/a.ts" } },
+          ],
+        },
+      },
+      {
+        type: "message",
+        message: { role: "toolResult", toolCallId: "t1", toolName: "read", content: [{ type: "text", text: "line1\nline2" }] },
+      },
+    ];
+    const session = new TurnFoldSession({
+      appendEntry: () => {}, getEntries: () => entries, now: () => 0, nextId: () => "x", cwd: () => "/repo", mode: "smart",
+    });
+    // Indexes the messages first, while no final exists yet.
+    expect(session.resolve("late")).toBeUndefined();
+    entries.push({
+      type: "custom", customType: "turn-fold-final",
+      data: {
+        v: 3, id: "late", msgs: [10], thinkingMs: 2000, durationMs: 3000,
+        calls: [{ id: "t1", name: "read", label: "src/a.ts", folded: true, preview: "line1" }],
+      },
+    });
+
+    const view = session.resolve("late")!;
+    expect(view.thoughts).toEqual(["look"]);
+    expect(view.calls[0].args).toMatchObject({ path: "/repo/src/a.ts" });
+    expect(view.calls[0].result).toMatchObject({ toolCallId: "t1" });
+  });
+
+  test("a closed row-only turn never advertises an empty fold", () => {
+    const h = makeSession("smart");
+    h.session.startUserMessage();
+    h.session.startAssistantMessage(10);
+    h.session.endAssistantMessage(10, [
+      { type: "toolCall", id: "e1", name: "edit", arguments: { path: "/repo/a.ts" } },
+    ]);
+    h.session.toolStart("e1", "edit", { path: "/repo/a.ts" });
     h.session.startUserMessage();
     h.advance(50);
-    h.session.toolEnd("b1", "bash", { content: [{ type: "text", text: "ok" }] }, false, 50);
+    h.session.toolEnd("e1", "edit", { content: [{ type: "text", text: "ok" }] }, false, 50);
 
     const duration = h.of("turn-fold-duration")[0].data;
-    expect(duration.stats).toMatchObject({ commands: 1, failed: 0 });
+    expect(duration.stats).toMatchObject({ updated: 1, failed: 0 });
     expect(h.of("turn-fold-final")).toHaveLength(0);
-    expect(h.session.resolve(duration.id)).toBeUndefined();
+    // The bar exists for every turn now, even when nothing folds into it.
+    expect(h.session.hasSummary(duration.id)).toBe(true);
+    const view = h.session.resolve(duration.id)!;
+    expect(view.settled).toBe(true);
+    expect(view.stats).toMatchObject({ updated: 1 });
+    expect(formatTurnLine(view, style)).toContain("1 file updated");
   });
 
   test("compact mode folds a bash-only turn", () => {
@@ -151,19 +285,32 @@ describe("turn fold session", () => {
     h.session.toolEnd("b1", "bash", { content: [{ type: "text", text: "PASS" }] }, false, 100);
     h.session.settle(false);
 
-    expect(h.of("turn-fold-summary")).toHaveLength(0);
+    expect(h.of("turn-fold-summary")).toHaveLength(1);
     const final = h.of("turn-fold-final")[0].data;
     expect(final.calls[0].folded).toBe(true);
     expect(h.of("turn-fold-duration")[0].data.stats).toMatchObject({ commands: 1 });
 
     const view = h.session.resolve(final.id)!;
-    const line = formatSummaryLine(view, {
-      live: false,
-      expanded: false,
-      style,
-      hint: "",
-    });
-    expect(line).toBe(`${BULLET} ran 1 shell command`);
+    expect(formatTurnLine(view, style)).toContain("Ran npm test");
+  });
+
+  test("a settled turn carries its ledger stats in memory", () => {
+    const h = makeSession("compact");
+    h.session.startUserMessage();
+    h.session.startAssistantMessage(10);
+    h.session.endAssistantMessage(10, [
+      { type: "toolCall", id: "e1", name: "edit", arguments: { path: "/repo/a.ts" } },
+    ]);
+    h.session.toolStart("e1", "edit", { path: "/repo/a.ts" });
+    h.advance(50);
+    h.session.toolEnd("e1", "edit", { content: [{ type: "text", text: "ok" }] }, false, 50);
+    h.session.settle(false);
+
+    // The in-memory final carries the same ledger facts as the duration entry.
+    const final = h.of("turn-fold-final")[0].data;
+    const view = h.session.resolve(final.id)!;
+    expect(view.stats).toMatchObject({ updated: 1 });
+    expect(h.of("turn-fold-duration")[0].data.stats).toMatchObject({ updated: 1 });
   });
 
   test("routes a tool completion from a superseded turn to its own turn", () => {
@@ -211,29 +358,23 @@ describe("turn fold session", () => {
     h.session.updateAssistantMessage(10, [{ type: "thinking", thinking: "hmm" }]);
 
     h.advance(1200);
-    expect(h.session.status()).toMatchObject({
-      kind: "thinking",
-      label: "Thinking",
-      elapsedMs: 1200,
-    });
+    expect(h.session.status()).toMatchObject({ id: "id1", elapsedMs: 1200, thinkingMs: 1200, thinkingActive: true });
 
     h.advance(11000);
-    expect(h.session.status()).toMatchObject({
-      kind: "thinking",
-      label: "Still thinking",
-      elapsedMs: 12200,
-    });
+    expect(h.session.status()).toMatchObject({ id: "id1", elapsedMs: 12200, thinkingMs: 12200, thinkingActive: true });
 
     h.session.toolStart("t1", "read", { path: "/repo/a.ts" });
+    // The block closed with the tool call; its end time anchors the byline's 2s `thought for` tail
+    // (the fake clock starts at 1_000_000).
+    expect(h.session.status()).toMatchObject({ thinkingActive: false, thinkingEndedAt: 1_012_200 });
     h.advance(500);
-    expect(h.session.status()).toMatchObject({
-      kind: "tool",
-      name: "read",
-      label: "a.ts",
-      elapsedMs: 500,
-    });
+    expect(h.session.status()).toMatchObject({ id: "id1", elapsedMs: 12700, thinkingMs: 12200 });
 
     h.session.toolEnd("t1", "read", { content: [{ type: "text", text: "x" }] }, false, 500);
+    // The line stays up until the turn settles; it must not fall back to pi's default mid-turn.
+    expect(h.session.status()).toMatchObject({ id: "id1", elapsedMs: 12700, thinkingMs: 12200 });
+
+    h.session.settle(false);
     expect(h.session.status()).toBeUndefined();
   });
 
@@ -289,6 +430,7 @@ describe("turn fold session", () => {
     ]);
     h.session.toolStart("t1", "read", { path: "/repo/a.ts" });
     h.session.toolEnd("t1", "read", { content: [{ type: "text", text: "a" }] }, false, 10);
+    h.entries.push({ type: "message", message: { role: "assistant", timestamp: 10, content: [{ type: "thinking", thinking: "look" }] } });
     h.session.settle(false);
 
     const final = h.of("turn-fold-final")[0].data;
@@ -303,7 +445,7 @@ describe("turn fold session", () => {
     const view = resumed.resolve(final.id)!;
     expect(view.live).toBe(false);
     expect(view.calls).toHaveLength(1);
-    expect(view.thoughts.length).toBeGreaterThan(0);
+    expect(view.thoughts).toEqual(["look"]);
   });
 
   test("a turn with no assistant activity has no duration line", () => {
@@ -326,7 +468,7 @@ describe("turn fold session", () => {
     expect(final.calls[0]).toMatchObject({
       name: "bash",
       preview: "interrupted",
-      folded: false,
+      folded: true,
     });
     expect(h.of("turn-fold-duration")[0].data.aborted).toBe(true);
   });
@@ -336,25 +478,25 @@ describe("turn fold session", () => {
     h.session.startUserMessage();
     h.session.startAssistantMessage(10);
     h.session.endAssistantMessage(10, [
-      { type: "toolCall", id: "b1", name: "bash", arguments: { command: "one" } },
+      { type: "toolCall", id: "e1", name: "edit", arguments: { path: "/repo/one.ts" } },
     ]);
-    h.session.toolStart("b1", "bash", { command: "one" });
-    h.session.toolEnd("b1", "bash", { content: [{ type: "text", text: "ok" }] }, false, 10);
+    h.session.toolStart("e1", "edit", { path: "/repo/one.ts" });
+    h.session.toolEnd("e1", "edit", { content: [{ type: "text", text: "ok" }] }, false, 10);
 
     h.session.setMode("compact");
     h.session.startUserMessage();
     h.session.startAssistantMessage(20);
     h.session.endAssistantMessage(20, [
-      { type: "toolCall", id: "b2", name: "bash", arguments: { command: "two" } },
+      { type: "toolCall", id: "e2", name: "edit", arguments: { path: "/repo/two.ts" } },
     ]);
-    h.session.toolStart("b2", "bash", { command: "two" });
-    h.session.toolEnd("b2", "bash", { content: [{ type: "text", text: "ok" }] }, false, 10);
+    h.session.toolStart("e2", "edit", { path: "/repo/two.ts" });
+    h.session.toolEnd("e2", "edit", { content: [{ type: "text", text: "ok" }] }, false, 10);
     h.session.settle(false);
 
-    expect(h.of("turn-fold-summary")).toHaveLength(0);
+    expect(h.of("turn-fold-summary")).toHaveLength(2);
     const finals = h.of("turn-fold-final");
     expect(finals).toHaveLength(1);
-    expect(finals[0].data.calls[0]).toMatchObject({ name: "bash", folded: true });
+    expect(finals[0].data.calls[0]).toMatchObject({ name: "edit", folded: true });
 
     h.session.setMode("off");
     h.session.startUserMessage();
@@ -366,27 +508,39 @@ describe("turn fold session", () => {
     h.session.toolEnd("r1", "read", { content: [{ type: "text", text: "x" }] }, false, 10);
     h.session.settle(false);
 
-    expect(h.of("turn-fold-summary")).toHaveLength(0);
+    // Mode "off" turns never place a summary; the smart and compact lines remain.
+    expect(h.of("turn-fold-summary")).toHaveLength(2);
     expect(h.of("turn-fold-final")).toHaveLength(1);
   });
 
-  test("thinking-only assistant message stays in status bar until the next step", () => {
+  test("thinking-only turn places its fold line at the first assistant step", () => {
     const h = makeSession("smart");
     h.session.startUserMessage();
     h.session.startAssistantMessage(10);
+    // The line exists and is live from the first assistant step on, not at settle.
+    expect(h.of("turn-fold-summary")).toHaveLength(1);
     h.session.updateAssistantMessage(10, [{ type: "thinking", thinking: "plan" }]);
-    expect(h.of("turn-fold-summary")).toHaveLength(0);
+    expect(h.of("turn-fold-summary")).toHaveLength(1);
 
     h.advance(3000);
     h.session.updateAssistantMessage(10, [
       { type: "thinking", thinking: "plan" },
       { type: "text", text: "Here is the answer." },
     ]);
-    // Pure text replies do not need a fold placeholder beside the answer.
-    expect(h.of("turn-fold-summary")).toHaveLength(0);
+    expect(h.of("turn-fold-summary")).toHaveLength(1);
+
+    h.session.endAssistantMessage(10, [
+      { type: "thinking", thinking: "plan" },
+      { type: "text", text: "Here is the answer." },
+    ]);
+    expect(h.of("turn-fold-summary")).toHaveLength(1);
+    expect(h.session.resolve("id1")?.settled).toBe(false);
+
+    h.session.settle(false);
+    expect(h.session.resolve("id1")?.settled).toBe(true);
   });
 
-  test("thinking never writes a scrollback fold line", () => {
+  test("thinking updates the fold line but writes no tool rows", () => {
     const h = makeSession("smart");
     h.session.startUserMessage();
     h.session.startAssistantMessage(10);
@@ -396,7 +550,7 @@ describe("turn fold session", () => {
       { type: "thinking", thinking: "plan" },
       { type: "toolCall", id: "r1", name: "read", arguments: { path: "/repo/src/a.ts" } },
     ]);
-    expect(h.of("turn-fold-summary")).toHaveLength(0);
+    expect(h.of("turn-fold-summary")).toHaveLength(1);
     expect(h.session.resolve("id1")?.thoughts).toEqual(["plan"]);
   });
 
@@ -410,7 +564,8 @@ describe("turn fold session", () => {
     h.session.toolStart("r1", "read", { path: "/repo/src/a.ts" });
     h.session.toolEnd("r1", "read", { content: [{ type: "text", text: "ok" }] }, false, 20);
 
-    // Step 2 belongs to the same user turn: still no scrollback fold or early final.
+    // Step 2 belongs to the same user turn: the summary placeholder is placed above its
+    // answer, but no final or duration line is written before the turn settles.
     h.session.startAssistantMessage(20);
     h.session.endAssistantMessage(20, [
       { type: "toolCall", id: "r2", name: "read", arguments: { path: "/repo/src/b.ts" } },
@@ -418,10 +573,12 @@ describe("turn fold session", () => {
     h.session.toolStart("r2", "read", { path: "/repo/src/b.ts" });
     h.session.toolEnd("r2", "read", { content: [{ type: "text", text: "ok" }] }, false, 20);
 
-    expect(h.of("turn-fold-summary")).toHaveLength(0);
+    // The placeholder is placed at the turn's first assistant step and stays live.
+    expect(h.of("turn-fold-summary")).toHaveLength(1);
     expect(h.of("turn-fold-final")).toHaveLength(0);
 
     h.session.settle(false);
+    expect(h.of("turn-fold-summary")).toHaveLength(1);
     const finals = h.of("turn-fold-final");
     expect(finals).toHaveLength(1);
     expect(finals[0].data.calls).toHaveLength(2);
@@ -434,15 +591,15 @@ describe("turn fold session", () => {
     h.session.startAssistantMessage(10);
     h.session.endAssistantMessage(10, [
       { type: "toolCall", id: "r1", name: "read", arguments: { path: "/repo/src/a.ts" } },
-      { type: "toolCall", id: "b1", name: "bash", arguments: { command: "npm test" } },
+      { type: "toolCall", id: "e1", name: "edit", arguments: { path: "/repo/src/a.ts" } },
     ]);
     h.session.toolStart("r1", "read", { path: "/repo/src/a.ts" });
     const id = "id1"; // the turn created by startUserMessage
     expect(h.session.resolve(id)?.live).toBe(true);
 
     h.session.toolEnd("r1", "read", { content: [{ type: "text", text: "ok" }] }, false, 20);
-    h.session.toolStart("b1", "bash", { command: "npm test" });
+    h.session.toolStart("e1", "edit", { path: "/repo/src/a.ts" });
     expect(h.session.resolve(id)?.live).toBe(false);
-    expect(h.session.status()).toMatchObject({ kind: "tool", name: "bash", label: "npm test" });
+    expect(h.session.status()).toMatchObject({ id: "id1" });
   });
 });

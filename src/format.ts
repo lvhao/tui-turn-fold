@@ -4,20 +4,47 @@
 export type FoldMode = "smart" | "compact" | "off";
 export type Kind = "edit" | "search" | "read" | "list" | "mcp" | "agent" | "other" | "bash";
 export type RunningTool = { name: string; label: string; folded?: boolean };
-export type Call = RunningTool & { ms?: number; error?: boolean; preview?: string };
+export type Call = RunningTool & { id?: string; ms?: number; error?: boolean; preview?: string; args?: any; result?: any };
 export type TurnStats = { updated: number; commands: number; read: number; searches: number; listed: number; failed: number };
 export type SegmentView = {
+  /** Turn id: seeds the past/present verb and keeps the bar stable across reloads. */
+  id?: string;
   calls: Call[]; thoughts: string[]; thinkingMs: number; durationMs: number;
   live: boolean; thinkingActive: boolean; thinkingSegmentMs: number; running: RunningTool[]; summary?: string;
+  /** True once the turn has settled; the bar switches from present to past tense. */
+  settled?: boolean;
+  /** Settle wall-clock, for the `done 1:42 PM` tail. */
+  endedAt?: number;
+  aborted?: boolean;
+  /** Ledger stats from a legacy duration entry, used when no calls were persisted. */
+  stats?: TurnStats;
+  /** Assistant message timestamps whose thinking blocks fill `thoughts` after a reload. */
+  msgs?: number[];
 };
 export interface Style { fg(color: string, text: string): string; bold(text: string): string; italic(text: string): string }
-export type SummaryOptions = { live: boolean; expanded: boolean; style: Style; hint?: string };
+/** Ledger stats, in Claude Code's order; the settled line carries at most three. */
+const STAT_SPECS: [keyof TurnStats, (n: number) => string, string][] = [
+  ["updated", (n) => `${qty(n, "file")} updated`, "dim"], ["commands", (n) => qty(n, "command"), "dim"],
+  ["failed", (n) => `${n} failed`, "error"], ["read", (n) => `${qty(n, "file")} read`, "dim"],
+  ["searches", (n) => qty(n, "search", "searches"), "dim"],
+  ["listed", (n) => `${qty(n, "directory", "directories")} listed`, "dim"],
+];
 export type ToolResultView = {
   name: string; result: any; args: any; isError: boolean; isPartial: boolean;
-  expanded: boolean; durationMs?: number; style: Style; cwd: string;
+  expanded: boolean; durationMs?: number; style: Style; cwd: string; expandHint?: string;
 };
 
 export const BULLET = process.platform === "darwin" ? "⏺" : "●";
+/** Claude Code's turn-end verbs and its rotating live verbs. */
+export const PAST_VERBS = ["Baked", "Brewed", "Churned", "Cogitated", "Cooked", "Crunched", "Sautéed", "Worked"];
+export const PRESENT_VERBS = ["Accomplishing", "Actioning", "Actualizing", "Architecting", "Baking", "Beaming", "Beboppin'", "Befuddling", "Billowing", "Blanching", "Bloviating", "Boogieing", "Boondoggling", "Booping", "Bootstrapping", "Brewing", "Bunning", "Burrowing", "Calculating", "Canoodling", "Caramelizing", "Cascading", "Catapulting", "Cerebrating", "Channeling", "Channelling", "Choreographing", "Churning", "Clauding", "Coalescing", "Cogitating", "Combobulating", "Composing", "Computing", "Concocting", "Considering", "Contemplating", "Cooking", "Crafting", "Creating", "Crunching", "Crystallizing", "Cultivating", "Deciphering", "Deliberating", "Determining", "Dilly-dallying", "Discombobulating", "Doing", "Doodling", "Drizzling", "Ebbing", "Effecting", "Elucidating", "Embellishing", "Enchanting", "Envisioning", "Evaporating", "Fermenting", "Fiddle-faddling", "Finagling", "Flambéing", "Flibbertigibbeting", "Flowing", "Flummoxing", "Fluttering", "Forging", "Forming", "Frolicking", "Frosting", "Gallivanting", "Galloping", "Garnishing", "Generating", "Gesticulating", "Germinating", "Gitifying", "Grooving", "Gusting", "Harmonizing", "Hashing", "Hatching", "Herding", "Honking", "Hullaballooing", "Hyperspacing", "Ideating", "Imagining", "Improvising", "Incubating", "Inferring", "Infusing", "Ionizing", "Jitterbugging", "Julienning", "Kneading", "Leavening", "Levitating", "Lollygagging", "Manifesting", "Marinating", "Meandering", "Metamorphosing", "Misting", "Moonwalking", "Moseying", "Mulling", "Mustering", "Musing", "Nebulizing", "Nesting", "Newspapering", "Noodling", "Nucleating", "Orbiting", "Orchestrating", "Osmosing", "Perambulating", "Percolating", "Perusing", "Philosophising", "Photosynthesizing", "Pollinating", "Pondering", "Pontificating", "Pouncing", "Precipitating", "Prestidigitating", "Processing", "Proofing", "Propagating", "Puttering", "Puzzling", "Quantumizing", "Razzle-dazzling", "Razzmatazzing", "Recombobulating", "Reticulating", "Roosting", "Ruminating", "Sautéing", "Scampering", "Schlepping", "Scurrying", "Seasoning", "Shenaniganing", "Shimmying", "Simmering", "Skedaddling", "Sketching", "Slithering", "Smooshing", "Sock-hopping", "Spelunking", "Spinning", "Sprouting", "Stewing", "Sublimating", "Swirling", "Swooping", "Symbioting", "Synthesizing", "Tempering", "Thinking", "Thundering", "Tinkering", "Tomfoolering", "Topsy-turvy", "Transfiguring", "Transmuting", "Twisting", "Undulating", "Unfurling", "Unravelling", "Vibing", "Waddling", "Wandering", "Warping", "Whatchamacalliting", "Whirlpooling", "Whirring", "Whisking", "Wibbling", "Working", "Wrangling", "Zesting", "Zigzagging"];
+const pickBySeed = (list: readonly string[], seed: string): string => {
+  let hash = 0;
+  for (let i = 0; i < seed.length; i++) hash = (hash * 31 + seed.charCodeAt(i)) >>> 0;
+  return list[hash % list.length];
+};
+export const pastVerbFor = (seed: string): string => pickBySeed(PAST_VERBS, seed);
+export const presentVerbFor = (seed: string): string => pickBySeed(PRESENT_VERBS, seed);
 
 const PATH_KEYS = ["path", "file_path"];
 const AGENT_KEYS = ["description", "task", "agent"];
@@ -25,10 +52,11 @@ const MCP_KEYS = ["query", "prompt", "url", "path", "id"];
 // [kind, displayName, labelArgKeys, maxLabelChars?]
 const TOOLS: Record<string, [Kind, string, string[], number?]> = {
   read: ["read", "Read", PATH_KEYS], ls: ["list", "LS", ["path"]],
-  grep: ["search", "Grep", ["pattern"], 120], find: ["search", "Find", ["pattern"], 120],
+  // Claude Code's userFacingName: Grep and Glob both render as `Search`.
+  grep: ["search", "Search", ["pattern"], 120], find: ["search", "Search", ["pattern"], 120],
   edit: ["edit", "Update", PATH_KEYS], write: ["edit", "Write", PATH_KEYS], apply_patch: ["edit", "Patch", PATH_KEYS],
   bash: ["bash", "Bash", ["command"], 200], subagent: ["agent", "Agent", AGENT_KEYS], task: ["agent", "Agent", AGENT_KEYS],
-  web_search: ["other", "WebSearch", ["query"], 120], fetch_content: ["other", "WebFetch", ["url"], 200],
+  web_search: ["other", "Web Search", ["query"], 120], fetch_content: ["other", "Fetch", ["url"], 200],
 };
 // [statusVerb, liveFoldVerb, pastFoldVerb, ledgerStatKey?]
 const KIND_META: Record<Kind, [string, string, string, (keyof TurnStats)?]> = {
@@ -38,21 +66,21 @@ const KIND_META: Record<Kind, [string, string, string, (keyof TurnStats)?]> = {
   mcp: ["Calling", "", ""], other: ["Calling", "calling", "called"],
 };
 const CAT_ORDER: [Kind, string, string?][] = [["edit", "file"], ["search", "pattern"], ["read", "file"], ["list", "directory", "directories"]];
-const STAT_SPECS: [keyof TurnStats, (n: number) => string, string][] = [
-  ["updated", (n) => `${qty(n, "file")} updated`, "dim"], ["commands", (n) => qty(n, "command"), "dim"],
-  ["failed", (n) => `${n} failed`, "error"], ["read", (n) => `${qty(n, "file")} read`, "dim"],
-  ["searches", (n) => qty(n, "search", "searches"), "dim"],
-];
 const ANSI = new RegExp("\\x1b\\[[0-9;?]*[ -/]*[@-~]", "g");
 const PAD = "     ";
+/** Claude Code's result marker, indented under a `⏺` row. */
+const foldPrefix = (s: Style): string => `  ${s.fg("dim", "⎿ \u00a0")}`;
 const qty = (n: number, one: string, many = `${one}s`, fmt: (s: string) => string = (s) => s): string =>
   `${fmt(String(n))} ${n === 1 ? one : many}`;
 
 export const kindOf = (name: string): Kind => TOOLS[name]?.[0] ?? (name.startsWith("mcp__") ? "mcp" : "other");
 export const isReadOnlyTool = (name: string): boolean => { const k = kindOf(name); return k === "read" || k === "search" || k === "list"; };
 export const isKnownTool = (name: string): boolean => name in TOOLS || name.startsWith("mcp__");
-export const shouldSummarize = (name: string, mode: FoldMode): boolean => mode === "compact" || (mode === "smart" && isReadOnlyTool(name));
-export const presentVerb = (name: string): string => (name === "write" ? "Writing" : KIND_META[kindOf(name)][0]);
+/** True for calls the fold covers; `folded: false` keeps that row in the transcript. */
+export const isFolded = (call: { folded?: boolean }): boolean => call.folded !== false;
+/** Claude Code folds bash next to the read-only tools and keeps edits as rows. */
+export const shouldSummarize = (name: string, mode: FoldMode): boolean =>
+  mode === "compact" || (mode === "smart" && (isReadOnlyTool(name) || kindOf(name) === "bash"));
 export const cleanLine = (text: string): string => text.replace(ANSI, "").replace(/[\r\n\t]+/g, " ").trim();
 export const shortPath = (path: string, cwd: string): string => (path && cwd && path.startsWith(`${cwd}/`) ? path.slice(cwd.length + 1) : path);
 export const shortLabel = (name: string, label: string, cwd: string): string => {
@@ -121,9 +149,14 @@ export function formatDuration(ms: number): string {
   return m < 60 ? (s % 60 ? `${m}m ${s % 60}s` : `${m}m`) : (m % 60 ? `${h}h ${m % 60}m` : `${h}h`);
 }
 
-export const thinkingPhase = (ms: number): string =>
-  ms < 10_000 ? "Thinking" : ms < 20_000 ? "Still thinking" : ms < 30_000 ? "Thinking more"
-    : ms < 45_000 ? "Almost done thinking" : "Deep in thought";
+
+/** A leading `⏺` must not become part of the first Markdown block, or the block stops rendering. */
+export function startsBlock(markdown: string): boolean {
+  const first = markdown.split("\n").find((line) => line.trim() !== "") ?? "";
+  if (/^( {4}|\t)/.test(first)) return true; // indented code
+  const head = first.trimStart();
+  return /^(#{1,6}\s|[-*+]\s|\d+[.)]\s|>|```|~~~|\||<|!\[|`|~|-{3,}|\*{3,}|_{3,})/.test(head);
+}
 
 export function turnStats(calls: readonly Call[]): TurnStats {
   const stats: TurnStats = { updated: 0, commands: 0, read: 0, searches: 0, listed: 0, failed: 0 };
@@ -135,32 +168,39 @@ export function turnStats(calls: readonly Call[]): TurnStats {
   return stats;
 }
 
-export function formatThinking(view: SegmentView, live: boolean, style: Style): string | undefined {
-  if (live && view.thinkingActive) {
-    const seg = view.thinkingSegmentMs ?? 0;
-    return seg < 10_000
-      ? style.fg("dim", `Thinking for ${style.bold(formatDuration(Math.max(1000, seg)))}`)
-      : style.fg("warning", thinkingPhase(seg).toLowerCase());
-  }
-  if (!view.thinkingActive && view.thinkingMs <= 0 && !view.thoughts.length) return undefined;
-  return style.fg("dim", `Thought for ${style.bold(formatDuration(Math.max(1000, view.thinkingMs)))}`);
+export function formatThinking(view: SegmentView, style: Style): string | undefined {
+  if (view.thinkingMs <= 0 && !view.thoughts.length) return undefined;
+  return `Thought for ${style.bold(formatDuration(Math.max(1000, view.thinkingMs)))}`;
 }
+
+/** A single call is named by what it touched, not by a count of one. */
+const SINGLE_VERB: Record<Kind, [string, string]> = {
+  read: ["Read", "Reading"], search: ["Searched", "Searching"], list: ["Listed", "Listing"],
+  edit: ["Updated", "Updating"], bash: ["Ran", "Running"], agent: ["Ran agent", "Running agent"],
+  mcp: ["Called", "Calling"], other: ["Called", "Calling"],
+};
 
 /** One category line per count, in Claude Code's order, with live/past tense. */
 export function summaryParts(view: SegmentView, live: boolean, style: Style): string[] {
+  const folded = [...view.calls, ...(live ? view.running : [])].filter(isFolded);
+  if (folded.length === 1 && folded[0].label) {
+    const call = folded[0] as Call;
+    const verb = SINGLE_VERB[kindOf(call.name)][live ? 1 : 0];
+    return [`${call.error && !live ? "tried to " : ""}${call.error && !live ? verb.toLowerCase() : verb} ${call.label}`];
+  }
   const counts: Partial<Record<Kind, number>> = {}, mcp = new Set<string>(), agents: RunningTool[] = [];
   let mcpTotal = 0;
-  const scan = (list: readonly RunningTool[], active: boolean) => {
+  const scan = (list: readonly RunningTool[]) => {
     for (const c of list) {
-      if (c.folded === false) continue;
+      if (!isFolded(c)) continue;
       const k = kindOf(c.name);
       counts[k] = (counts[k] ?? 0) + 1;
       if (k === "mcp") { mcp.add(mcpLabel(c.name)); mcpTotal++; }
-      else if (active && k === "agent") agents.push(c);
+      else if (live && k === "agent") agents.push(c);
     }
   };
-  scan(view.calls, false);
-  if (live) scan(view.running, true);
+  scan(view.calls);
+  if (live) scan(view.running);
   const parts: string[] = [], bold = (s: string) => style.bold(s);
   const add = (k: Kind, one: string, many?: string) => {
     const n = counts[k] ?? 0;
@@ -182,7 +222,6 @@ export function summaryParts(view: SegmentView, live: boolean, style: Style): st
 }
 
 type Memo<R> = { d: unknown[]; out: R };
-const summaryMemo = new WeakMap<SegmentView, Memo<string | undefined>>();
 const expandedMemo = new WeakMap<SegmentView, Memo<string[]>>();
 const resultMemo = new WeakMap<object, Memo<string[]>>();
 
@@ -205,56 +244,202 @@ const viewDeps = (v: SegmentView, s: Style): unknown[] => [
 
 export const formatToolCall = (name: string, label: string, cwd: string, style: Style): string => {
   const short = shortLabel(name, label, cwd);
-  return `${style.fg("success", BULLET)} ${style.bold(displayName(name))}${short ? style.fg("muted", `(${short})`) : ""}`;
+  return `${style.fg("success", BULLET)} ${style.bold(displayName(name))}${short ? `(${short})` : ""}`;
 };
 
-export function formatSummaryLine(view: SegmentView, o: SummaryOptions): string | undefined {
+const DOT = " · ";
+const clip = (text: string, max: number): string => (text.length > max ? `${text.slice(0, max - 1)}…` : text);
+
+/**
+ * One bar per turn: present tense while it runs, past tense once it settles.
+ * The same line carries the tool ledger, so there is no separate summary row.
+ */
+export function formatTurnLine(view: SegmentView, style: Style): string | undefined {
   if (view.summary) return view.summary;
-  const deps = [...viewDeps(view, o.style), view.thinkingMs, view.thinkingSegmentMs, view.live, view.thinkingActive, o.live, o.expanded, o.hint];
-  return memo(summaryMemo, view, deps, () => {
-    const leading = formatThinking(view, o.live, o.style), parts = summaryParts(view, o.live, o.style);
-    if (!leading && !parts.length) return undefined;
-    const body = [leading, ...parts.map((p) => o.style.fg("dim", p))].filter(Boolean).join(", ") + (o.live ? "…" : "");
-    const failed = view.calls.filter((c) => c.error && c.folded !== false).length;
-    const marker = parts.length ? o.style.fg("success", BULLET) : o.style.fg("dim", "∴");
-    const hint = o.expanded || !o.hint ? "" : o.style.fg("dim", ` (${o.hint})`);
-    return `${marker} ${body}${failed > 0 ? o.style.fg("error", `, ${failed} failed`) : ""}${hint}`;
-  });
+  const live = view.settled !== true;
+  const id = view.id ?? String(view.durationMs);
+  const dur = formatDuration(Math.max(live ? 1000 : 0, view.durationMs));
+  const dim = (text: string) => style.fg("dim", text);
+  const failed = view.calls.filter((c) => c.error && isFolded(c)).length;
+  const parts: string[] = [];
+  if (!live) {
+    const thought = formatThinking(view, style);
+    if (thought) parts.push(thought);
+  }
+  let counts = summaryParts(view, live, style);
+  if (!counts.length && view.stats) {
+    counts = STAT_SPECS.filter(([k]) => view.stats![k] > 0).slice(0, 3).map(([k, fmt]) => fmt(view.stats![k]));
+  }
+  if (!parts.length && counts.length) counts = [counts[0][0].toUpperCase() + counts[0].slice(1), ...counts.slice(1)];
+  parts.push(...counts.slice(0, Math.max(0, 3 - parts.length)));
+  if (live) {
+    // A lone running call already named itself; only counts need the latest label as context.
+    const single = [...view.calls, ...view.running].filter(isFolded).length === 1;
+    const running = single ? undefined : view.running.filter(isFolded).at(-1);
+    if (running?.label) parts.push(clip(running.label, 48));
+  }
+  const head = live
+    ? `${style.fg("accent", "✻")} ${style.fg("accent", `${presentVerbFor(id)}… (${dur})`)}`
+    : view.aborted
+      ? `${dim("∷")} ${dim(`Interrupted after ${dur}`)}`
+      : `${dim("✻")} ${dim(`${pastVerbFor(id)} for ${dur}`)}`;
+  let line = head;
+  const body = parts.join(", ");
+  if (body) line += DOT + dim(body);
+  if (failed) line += DOT + style.fg("error", `${failed} failed`);
+  if (!live && !view.aborted && view.endedAt !== undefined) line += DOT + dim(`done ${formatClock(view.endedAt)}`);
+  return line;
 }
 
-export function formatExpandedLines(view: SegmentView, style: Style): string[] {
-  return memo(expandedMemo, view, viewDeps(view, style), () => {
-    const out = view.thoughts.map((t) => `  ${style.fg("dim", style.italic(t))}`);
-    for (const [list, done] of [[view.calls, true], [view.running, false]] as [readonly Call[], boolean][]) {
-      for (const c of list) {
-        if (c.folded === false) continue;
-        out.push(`  ${formatToolCall(c.name, c.label, "", style)}`);
-        const ms = done && typeof c.ms === "number" ? ` in ${formatDuration(c.ms)}` : "";
-        const detail = !done ? "running…" : c.error ? `failed${ms}` : `${c.preview || "done"}${ms}`;
-        out.push(`    ${style.fg("dim", "⎿  ")}${style.fg(done && c.error ? "error" : "dim", detail)}`);
+function expandedCallRows(c: Call, done: boolean, style: Style, cwd: string): string[] {
+  const out = [`  ${formatToolCall(c.name, c.label, "", style)}`];
+  if (!done) {
+    out.push(`  ${foldPrefix(style)}${style.fg("dim", "running…")}`);
+  } else if (c.result !== undefined) {
+    const rows = formatToolResult({
+      name: c.name, result: c.result, args: c.args ?? { path: c.label }, isError: Boolean(c.error),
+      isPartial: false, expanded: true, durationMs: c.ms, style, cwd,
+    });
+    for (const r of rows) out.push(`  ${r}`);
+  } else {
+    const ms = typeof c.ms === "number" ? ` in ${formatDuration(c.ms)}` : "";
+    const detail = c.error ? `${c.preview || "failed"}${ms}` : `${c.preview || "done"}${ms}`;
+    out.push(`  ${foldPrefix(style)}${style.fg(c.error ? "error" : "dim", detail)}`);
+  }
+  return out;
+}
+
+export function formatExpandedLines(view: SegmentView, style: Style, cwd = ""): string[] {
+  return memo(expandedMemo, view, [...viewDeps(view, style), cwd], () => {
+    // Thinking can be long: keep the newest blocks, bound each block's height, and clip
+    // pathological single lines the same way diff rows are clipped.
+    const thoughtBlock = (thought: string): string[] => {
+      const raw = thought.split(/\r?\n/);
+      const rows = raw.slice(0, MAX_THOUGHT_LINES).map((line) => {
+        const text = line.trimEnd();
+        if (!text) return "";
+        const clipped = text.length > MAX_THOUGHT_CHARS ? `${text.slice(0, MAX_THOUGHT_CHARS - 1)}…` : text;
+        return `  ${style.fg("dim", style.italic(clipped))}`;
+      });
+      if (raw.length > MAX_THOUGHT_LINES) {
+        rows.push(`  ${style.fg("dim", `… +${raw.length - MAX_THOUGHT_LINES} lines`)}`);
       }
+      return rows;
+    };
+    const thoughtRows = view.thoughts.slice(-MAX_THOUGHTS).map(thoughtBlock);
+    if (view.thoughts.length > MAX_THOUGHTS) {
+      thoughtRows.unshift([`  ${style.fg("dim", `… +${view.thoughts.length - MAX_THOUGHTS} earlier thoughts`)}`]);
     }
-    return out;
+    const callRows = view.calls.filter(isFolded).map((c) => expandedCallRows(c, true, style, cwd));
+    const runningRows = view.running.filter(isFolded).map((c) => expandedCallRows(c, false, style, cwd));
+    // Newest first: the latest step sits at the top of an open fold, so a live turn never
+    // needs a scroll to show what it is thinking or doing right now. Each thought and each
+    // call keeps its own internal order; only the blocks are reversed.
+    const newestFirst = (groups: string[][]): string[] => groups.slice().reverse().flat();
+    if (runningRows.length) return [...newestFirst(runningRows), ...newestFirst(callRows), ...newestFirst(thoughtRows)];
+    if (view.thinkingActive) return [...newestFirst(thoughtRows), ...newestFirst(callRows), ...newestFirst(runningRows)];
+    return [...newestFirst(callRows), ...newestFirst(thoughtRows), ...newestFirst(runningRows)];
   });
 }
 
-const diffTone = (l: string) => (l[0] === "+" ? "success" : l[0] === "-" ? "error" : l.startsWith("@@") ? "accent" : "dim");
-const row = (s: Style, text: string, tone = "dim") => `${PAD}${s.fg(tone, text)}`;
-const capped = (head: string, items: string[], limit: number, render: (l: string) => string, tail: string) =>
-  items.length > limit ? [head, ...items.slice(0, limit).map(render), tail] : [head, ...items.map(render)];
+export interface ActionRow {
+  /** One line per action; the right-hand arrow opens its detail. */
+  label: string;
+  detail: string[];
+}
 
-function editRows(v: ToolResultView, prefix: string, path: string): string[] {
+const actionMemo = new WeakMap<object, Memo<ActionRow[]>>();
+
+/** The expanded bar has two levels: one row per action, then that action's output on demand. */
+export function formatActionRows(view: SegmentView, style: Style, cwd = ""): ActionRow[] {
+  return memo(actionMemo, view, [...viewDeps(view, style), cwd], () => {
+    const thoughtBlock = (thought: string): ActionRow => {
+      const raw = thought.split(/\r?\n/);
+      const detail = raw.slice(0, MAX_THOUGHT_LINES).map((line) => {
+        const text = line.trimEnd();
+        if (!text) return "";
+        const clipped = text.length > MAX_THOUGHT_CHARS ? `${text.slice(0, MAX_THOUGHT_CHARS - 1)}…` : text;
+        return `  ${style.fg("dim", style.italic(clipped))}`;
+      });
+      if (raw.length > MAX_THOUGHT_LINES) {
+        detail.push(`  ${style.fg("dim", `… +${raw.length - MAX_THOUGHT_LINES} lines`)}`);
+      }
+      const head = (raw[0] ?? "").trimEnd();
+      const label = head ? `${head.slice(0, MAX_THOUGHT_CHARS - 1)}${head.length > MAX_THOUGHT_CHARS ? "…" : ""}` : "Thought";
+      return { label: `  ${style.fg("dim", style.italic(label))}`, detail };
+    };
+    const thoughtRows = view.thoughts.slice(-MAX_THOUGHTS).map(thoughtBlock);
+    if (view.thoughts.length > MAX_THOUGHTS) {
+      thoughtRows.unshift({
+        label: `  ${style.fg("dim", `… +${view.thoughts.length - MAX_THOUGHTS} earlier thoughts`)}`,
+        detail: [],
+      });
+    }
+    const callRow = (c: Call, done: boolean): ActionRow => {
+      const lines = expandedCallRows(c, done, style, cwd);
+      return { label: lines[0], detail: lines.slice(1) };
+    };
+    const callRows = view.calls.filter(isFolded).map((c) => callRow(c, true));
+    const runningRows = view.running.filter(isFolded).map((c) => callRow(c, false));
+    // Newest first: the latest step sits at the top, so a live turn needs no scroll.
+    const newestFirst = (groups: ActionRow[]): ActionRow[] => groups.slice().reverse();
+    if (runningRows.length) return [...newestFirst(runningRows), ...newestFirst(callRows), ...newestFirst(thoughtRows)];
+    if (view.thinkingActive) return [...newestFirst(thoughtRows), ...newestFirst(callRows)];
+    return [...newestFirst(callRows), ...newestFirst(thoughtRows)];
+  });
+}
+
+/** Thinking is shown in full detail, up to a terminal-safe cap (newest blocks win). */
+const MAX_THOUGHTS = 12, MAX_THOUGHT_LINES = 40, MAX_THOUGHT_CHARS = 300;
+const diffTone = (l: string) => (l[0] === "+" ? "success" : l[0] === "-" ? "error" : "dim");
+const row = (s: Style, text: string, tone = "dim") => `${PAD}${s.fg(tone, text)}`;
+const GUTTER = "      ";
+const numbered = (s: Style, n: number, text: string, tone = "dim") => `${GUTTER}${s.fg("dim", `${String(n).padStart(3)} `)}${s.fg(tone, text)}`;
+const HUNK_RE = /^@@ -(\d+)(?:,\d+)? \+(\d+)(?:,\d+)? @@/;
+const isDiffRow = (l: string) => Boolean(l) && !l.startsWith("+++") && !l.startsWith("---") && !l.startsWith("\\") && !HUNK_RE.test(l);
+const capText = (l: string) => (l.length > 300 ? `${l.slice(0, 299)}…` : l);
+/** Collapsed rows show a taste; an explicit expand shows the real output, up to a terminal-safe cap. */
+const MAX_ROWS = 200;
+const rowLimit = (expanded: boolean, collapsed: number): number => (expanded ? MAX_ROWS : collapsed);
+
+function editRows(v: ToolResultView, prefix: string): string[] {
   const diff = String(v.result.details.diff).split("\n");
   let adds = 0, dels = 0;
   for (const l of diff) if (l[0] === "+" && !l.startsWith("+++")) adds++; else if (l[0] === "-" && !l.startsWith("---")) dels++;
-  const head = `${prefix}${v.style.fg("dim", `Updated ${path} (+${adds} -${dels})`)}`;
-  return v.expanded ? capped(head, diff, 40, (l) => row(v.style, l, diffTone(l)), row(v.style, `… ${diff.length - 40} more lines`)) : [head];
+  const label = [
+    adds > 0 ? `Added ${qty(adds, "line")}` : "",
+    dels > 0 ? `${adds > 0 ? "removed" : "Removed"} ${qty(dels, "line")}` : "",
+  ].filter(Boolean).join(", ") || "Updated";
+  const out = [`${prefix}${v.style.fg("dim", label)}`];
+  let oldNo = 0, newNo = 0, shown = 0;
+  const total = diff.filter(isDiffRow).length, limit = rowLimit(v.expanded, 40);
+  for (const line of diff) {
+    const hunk = HUNK_RE.exec(line);
+    if (hunk) { oldNo = Number(hunk[1]); newNo = Number(hunk[2]); continue; }
+    if (!line || line.startsWith("+++") || line.startsWith("---") || line.startsWith("\\")) continue;
+    if (shown >= limit) {
+      out.push(row(v.style, `… +${total - limit} lines${v.expandHint ? ` (${v.expandHint})` : ""}`));
+      break;
+    }
+    const kind = line[0], body = `${kind}${line.slice(1)}`;
+    const no = kind === "-" ? oldNo++ : newNo++;
+    if (kind === " ") oldNo++;
+    out.push(numbered(v.style, no, body, diffTone(kind)));
+    shown++;
+  }
+  return out;
 }
 
 function writeRows(v: ToolResultView, prefix: string, path: string): string[] {
-  const content = String(v.args?.content ?? ""), count = content ? content.split("\n").length : 0;
-  const head = `${prefix}${v.style.fg("dim", `Wrote ${qty(count, "line")} to ${path}`)}`;
-  return v.expanded ? capped(head, content.split("\n"), 20, (l) => row(v.style, cleanLine(l)), row(v.style, "…")) : [head];
+  const content = String(v.args?.content ?? "");
+  const lines = content ? content.split("\n") : [];
+  const head = `${prefix}${v.style.fg("dim", `Wrote ${qty(lines.length, "line")} to ${path}`)}`;
+  const limit = rowLimit(v.expanded, 20);
+  const out = [head, ...lines.slice(0, limit).map((l, i) => numbered(v.style, i + 1, cleanLine(l)))];
+  if (lines.length > limit) {
+    out.push(row(v.style, `… +${lines.length - limit} lines${v.expandHint ? ` (${v.expandHint})` : ""}`));
+  }
+  return out;
 }
 
 function readRows(v: ToolResultView, prefix: string): string[] {
@@ -262,17 +447,36 @@ function readRows(v: ToolResultView, prefix: string): string[] {
   const image = v.name === "read" && Array.isArray(v.result?.content) && v.result.content.some((b: any) => b?.type === "image");
   const label = v.name === "ls" ? `Listed ${qty(count, "entry", "entries")}` : image ? "Read image" : count > 0 ? `Read ${qty(count, "line")}` : "Read";
   const head = `${prefix}${v.style.fg("dim", label)}`;
-  return v.expanded ? [head, ...linesOf(text, 15).map((l) => row(v.style, l))] : [head];
+  if (!v.expanded) return [head];
+  const shown = linesOf(text, MAX_ROWS);
+  const out = [head, ...shown.map((l) => row(v.style, capText(l)))];
+  if (count > shown.length) out.push(row(v.style, `… +${count - shown.length} lines`));
+  return out;
 }
+
+function errorRows(v: ToolResultView, prefix: string): string[] {
+  const text = resultText(v.result);
+  const shown = linesOf(text, rowLimit(v.expanded, 1));
+  if (!shown.length) return [`${prefix}${v.style.fg("error", "failed")}`];
+  const out = shown.map((l, i) => `${i ? PAD : prefix}${v.style.fg("error", capText(l))}`);
+  if (v.expanded) {
+    const total = countLines(text);
+    if (total > shown.length) out.push(row(v.style, `… +${total - shown.length} lines`));
+  }
+  return out;
+}
+
 function genericRows(v: ToolResultView, prefix: string): string[] {
   const text = resultText(v.result), dur = v.durationMs && v.durationMs > 0 ? ` (${formatDuration(v.durationMs)})` : "";
-  const shown = linesOf(text, v.expanded ? 15 : 1);
+  const shown = linesOf(text, rowLimit(v.expanded, 1));
   if (!shown.length) return [`${prefix}${v.style.fg("dim", `done${dur}`)}`];
-  const out = shown.map((l, i) => `${i ? PAD : prefix}${v.style.fg("dim", l.length > 300 ? `${l.slice(0, 299)}…` : l)}`);
+  const out = shown.map((l, i) => `${i ? PAD : prefix}${v.style.fg("dim", capText(l))}`);
+  const total = countLines(text);
   if (!v.expanded) {
-    const total = countLines(text);
-    if (total > 1) out[0] += v.style.fg("dim", ` (+${total - 1} more lines)`);
+    if (total > 1) out[0] += v.style.fg("dim", ` (+${total - 1} more lines${v.expandHint ? `, ${v.expandHint}` : ""})`);
     if (dur) out[0] += v.style.fg("dim", dur);
+  } else if (total > shown.length) {
+    out.push(row(v.style, `… +${total - shown.length} lines`));
   }
   return out;
 }
@@ -280,23 +484,21 @@ function genericRows(v: ToolResultView, prefix: string): string[] {
 export function formatToolResult(v: ToolResultView): string[] {
   const target: object = v.result && typeof v.result === "object" ? v.result : v;
   const pathArg = v.args?.path ?? v.args?.file_path;
-  const deps = [v.name, v.isPartial, v.isError, v.expanded, v.durationMs, v.cwd, pathArg, v.args?.content, v.result?.content, v.result?.output, v.result?.stdout, v.result?.details?.diff, v.style];
+  const deps = [v.name, v.isPartial, v.isError, v.expanded, v.durationMs, v.cwd, v.expandHint, pathArg, v.args?.content, v.result?.content, v.result?.output, v.result?.stdout, v.result?.details?.diff, v.style];
   return memo(resultMemo, target, deps, () => {
-    const prefix = `  ${v.style.fg("dim", "⎿  ")}`;
+    const prefix = foldPrefix(v.style);
     if (v.isPartial) return [`${prefix}${v.style.fg("dim", "running…")}`];
-    if (v.isError) return [`${prefix}${v.style.fg("error", linesOf(resultText(v.result), 1)[0] ?? "failed")}`];
+    if (v.isError) return errorRows(v, prefix);
     const path = shortLabel(v.name, String(pathArg ?? ""), v.cwd) || "file";
-    if (v.name === "edit" && v.result?.details?.diff) return editRows(v, prefix, path);
-    if (v.name === "write") return writeRows(v, prefix, path);
+    if (v.name === "edit" && v.result?.details?.diff) return editRows(v, prefix);
+    if (v.name === "write" && v.args?.content !== undefined) return writeRows(v, prefix, path);
     if (v.name === "read" || v.name === "ls") return readRows(v, prefix);
     return genericRows(v, prefix);
   });
 }
 
-export function formatDurationLine(durationMs: number, aborted: boolean, style: Style, stats?: TurnStats, hint?: string): string {
-  const head = `${style.fg("accent", "✻")} ${style.fg("dim", `${aborted ? "Interrupted after" : "Worked for"} ${formatDuration(durationMs)}`)}`;
-  const parts: string[] = [];
-  if (stats) for (const [k, fmt, color] of STAT_SPECS) if (stats[k] > 0 && parts.length < 3) parts.push(style.fg(color, fmt(stats[k])));
-  const summary = parts.join(style.fg("dim", " · "));
-  return `${head}${summary ? ` · ${summary}` : ""}${hint ? style.fg("dim", ` (${hint})`) : ""}`;
-}
+/** Claude Code's `1:42 PM` for the settled line. */
+const CLOCK = new Intl.DateTimeFormat("en-US", { hour: "numeric", minute: "2-digit" });
+export const formatClock = (timestamp: number): string => CLOCK.format(new Date(timestamp));
+
+

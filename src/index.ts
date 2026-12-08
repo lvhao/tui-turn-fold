@@ -1,20 +1,14 @@
-/**
- * Pi host adapter for tui-turn-fold: wires extension events, the status line,
- * and entry/tool renderers to `session.ts` and `format.ts`.
- */
-import type { ExtensionAPI, ExtensionContext, ToolRenderers } from "@earendil-works/pi-coding-agent";
-import { MouseRegion, sliceByColumn, stripTerminalSequences, truncateToWidth, visibleWidth, type Component } from "@earendil-works/pi-tui";
+import { type ExtensionAPI, type ExtensionContext, type ToolRenderers } from "@earendil-works/pi-coding-agent";
+import { sliceByColumn, truncateToWidth, visibleWidth, type Component, type TuiMouseEvent } from "@earendil-works/pi-tui";
 import {
-  callLabel, displayName, formatDuration, formatDurationLine, formatExpandedLines, formatSummaryLine,
-  formatToolCall, formatToolResult, isKnownTool, isReadOnlyTool, presentVerb,
-  type FoldMode, type SegmentView, type TurnStats,
+  callLabel, formatActionRows, formatDuration, formatToolCall, formatToolResult, formatTurnLine,
+  isFolded, isKnownTool, presentVerbFor, shouldSummarize, startsBlock,
+  type FoldMode, type SegmentView,
 } from "./format.ts";
 import { TurnFoldSession, type StatusInfo } from "./session.ts";
 
 const FRAMES = process.env.TERM === "xterm-ghostty" ? ["·", "✢", "✳", "✶", "✻", "✻"] : ["·", "✢", "✳", "✶", "✻", "✽"];
 const FRAME_MS = 80, STATUS_MS = 500;
-const EMPTY: Component = { render: () => [], invalidate() {} };
-const BLANK: ToolRenderers = { renderShell: "self", renderCall: () => EMPTY, renderResult: () => EMPTY };
 
 /** Legacy `off` configs fall back to `smart`; `compact` sessions stay compact. */
 function readMode(entries: readonly any[]): FoldMode {
@@ -48,35 +42,98 @@ function lines(getLines: () => string[]): Component {
   };
 }
 
-function formatStatus(info: StatusInfo, columns: number, interruptHint: string): string {
-  const tail = ` · ${formatDuration(info.elapsedMs)} · ${columns >= 72 ? interruptHint : "esc"}`;
-  const head = info.kind === "thinking" ? `${info.label}…` : `${presentVerb(info.name)} ${info.label || displayName(info.name)}`;
-  return `${clip(head, Math.max(12, columns - visibleWidth(tail) - 4))}${tail}`;
+/** Claude Code's live line: `<Verb>… (12s · ↓ 202 tokens · thinking)`. */
+function formatStatus(info: StatusInfo, columns: number, now: number): string {
+  const parts: string[] = [];
+  if (info.elapsedMs >= 1000) parts.push(formatDuration(info.elapsedMs));
+  if (info.outputTokens > 0) parts.push(`↓ ${info.outputTokens} tokens`);
+  // Claude Code says `thinking` while a block is open, then its duration for 2s.
+  if (info.thinkingActive) parts.push("thinking");
+  else if (info.thinkingMs >= 1000 && info.thinkingEndedAt !== undefined && now - info.thinkingEndedAt < 2000) {
+    parts.push(`thought for ${formatDuration(info.thinkingMs)}`);
+  }
+  if (columns >= 72) parts.push("esc to interrupt");
+  const tail = ` (${parts.join(" · ")})`;
+  return `${clip(`${presentVerbFor(info.id)}…`, Math.max(12, columns - visibleWidth(tail) - 4))}${tail}`;
 }
 
 const expandable = (v?: SegmentView): v is SegmentView =>
-  Boolean(v && (v.thoughts.length > 0 || v.calls.some((c) => c.folded !== false) || v.running.some((c) => c.folded !== false)));
+  Boolean(v && (v.thoughts.length > 0 || v.calls.some(isFolded) || v.running.some(isFolded)));
 
-/** A clickable entry: one header line, plus the expanded detail while open. */
+/**
+ * Each row carries its own click target: clicking the header opens the fold, clicking an
+ * action row opens that action's detail. The right-hand arrow is the affordance.
+ */
+function clickableRows(getRows: () => { text: string; arrow?: string; onClick?: () => void }[]): Component {
+  let cache: { width: number; key: string; lines: string[] } | undefined;
+  return {
+    render(width: number): string[] {
+      const rows = getRows();
+      const key = rows.map((r) => `${r.text}\u0000${r.arrow ?? ""}`).join("\u0001");
+      if (cache && cache.width === width && cache.key === key) return cache.lines;
+      const rendered = rows.map(({ text, arrow }) => {
+        const base = truncateToWidth(text, width, "…");
+        const room = arrow ? width - visibleWidth(base) : 0;
+        return room >= 2 ? `${base}${" ".repeat(room - 1)}${arrow}` : base;
+      });
+      cache = { width, key, lines: rendered };
+      return rendered;
+    },
+    invalidate(): void { cache = undefined; },
+    handleMouse(ev: TuiMouseEvent) {
+      if (ev.type !== "click" || ev.button !== "left") return undefined;
+      const onClick = getRows()[ev.y]?.onClick;
+      if (!onClick) return undefined;
+      onClick();
+      cache = undefined;
+      return { handled: true, render: true };
+    },
+  };
+}
+
+/** A clickable entry: one header line; while open, one line per action, and detail on demand. */
 function foldEntry(o: {
-  id: string; key: string; expanded: boolean; theme: any; togglable?: boolean;
+  id: string; key: string; expanded: boolean; theme: any; togglable?: boolean; allowEmpty?: boolean; cwd: () => string;
   resolve: (id: string) => SegmentView | undefined; expandedIds: Set<string>;
+  visible?: (view: SegmentView | undefined) => boolean;
   head: (view: SegmentView | undefined, open: boolean, canOpen: boolean) => string | undefined;
 }): Component | undefined {
   let open = o.expanded || o.expandedIds.has(o.key);
+  const detailIds = new Set<number>();
   const can = (v?: SegmentView): v is SegmentView => Boolean(v && (!o.togglable || expandable(v)));
-  const render = (): string[] => {
-    const view = o.resolve(o.id), ok = can(view);
+  const buildRows = (): { text: string; arrow?: string; onClick?: () => void }[] => {
+    const view = o.resolve(o.id);
+    if (!view || (o.visible && !o.visible(view))) return [];
+    const ok = can(view);
     const first = o.head(view, ok && open, ok);
-    return !first ? [] : ok && open ? [first, ...formatExpandedLines(view, o.theme)] : [first];
+    const rows: { text: string; arrow?: string; onClick?: () => void }[] = [];
+    if (first) {
+      rows.push({
+        text: first,
+        onClick: () => {
+          if (!can(o.resolve(o.id))) return;
+          open = !open;
+          if (open) o.expandedIds.add(o.key); else o.expandedIds.delete(o.key);
+        },
+      });
+    }
+    if (!(ok && open)) return rows;
+    formatActionRows(view, o.theme, o.cwd()).forEach((action, index) => {
+      const detailOpen = detailIds.has(index);
+      rows.push({
+        text: action.label,
+        arrow: action.detail.length ? (detailOpen ? "▾" : "▸") : undefined,
+        onClick: () => {
+          if (!action.detail.length) return;
+          if (detailOpen) detailIds.delete(index); else detailIds.add(index);
+        },
+      });
+      if (detailOpen) for (const line of action.detail) rows.push({ text: line });
+    });
+    return rows;
   };
-  if (!render().length) return undefined;
-  return new MouseRegion(lines(render), (ev: any) => {
-    if (ev.type !== "click" || ev.button !== "left" || !can(o.resolve(o.id))) return undefined;
-    open = !open;
-    if (open) o.expandedIds.add(o.key); else o.expandedIds.delete(o.key);
-    return { handled: true, render: true };
-  });
+  if (!o.allowEmpty && !buildRows().length) return undefined;
+  return clickableRows(buildRows);
 }
 
 function compactTool(toolName: string): ToolRenderers {
@@ -88,7 +145,17 @@ function compactTool(toolName: string): ToolRenderers {
       lines(() => formatToolResult({
         name: toolName, result, args: call.args, isError: Boolean(call.isError), isPartial: Boolean(opts.isPartial),
         expanded: Boolean(opts.expanded), durationMs: call.durationMs, style: theme, cwd: call.cwd ?? "",
+        expandHint: opts.expanded ? undefined : call.keyHint?.("app.tools.expand", "to expand"),
       })),
+  };
+}
+
+/** A folded tool keeps no rows at all: the turn's single line is the only trace. */
+function hiddenTool(): ToolRenderers {
+  return {
+    renderShell: "self",
+    renderCall: () => lines(() => []),
+    renderResult: () => lines(() => []),
   };
 }
 
@@ -99,7 +166,6 @@ export default function turnFold(pi: ExtensionAPI): void {
   let timer: ReturnType<typeof setInterval> | undefined;
   let lastStatus: string | undefined;
   const expandedIds = new Set<string>();
-  const hints = { interrupt: "esc to interrupt", expand: "ctrl+o to expand" };
 
   const setWorking = (target: ExtensionContext | undefined, text: string | undefined): void => {
     try { target?.ui.setWorkingMessage(text); } catch { /* UI may be torn down. */ }
@@ -108,14 +174,15 @@ export default function turnFold(pi: ExtensionAPI): void {
   const updateStatus = (): void => {
     if (!session || !ctx) return;
     const info = session.status();
-    const text = info ? formatStatus(info, process.stdout.columns ?? 80, hints.interrupt) : undefined;
+    const text = info ? formatStatus(info, process.stdout.columns ?? 80, Date.now()) : undefined;
     if (text === lastStatus) return;
     lastStatus = text;
-    setWorking(ctx, text);
+    setWorking(ctx, text || "Working…");
   };
 
   const ensureTimer = (): void => {
-    if (!session || !ctx || timer) return;
+    if (!session || !ctx) return;
+    if (timer) return;
     updateStatus();
     timer = setInterval(updateStatus, STATUS_MS);
   };
@@ -127,12 +194,8 @@ export default function turnFold(pi: ExtensionAPI): void {
     if (nextCtx) ctx = nextCtx;
   };
 
-  const syncHints = (options: any): void => {
-    hints.interrupt = stripTerminalSequences(options.keyHint?.("app.interrupt", "to interrupt") ?? hints.interrupt);
-    hints.expand = stripTerminalSequences(options.keyHint?.("app.tools.expand", "to expand") ?? hints.expand);
-  };
-
   const resolve = (id: string) => session?.resolve(id);
+  const cwd = (): string => ctx?.sessionManager?.getCwd?.() ?? ctx?.cwd ?? "";
 
   pi.on("session_start", (_event: unknown, nextCtx: ExtensionContext) => {
     stopTimer(nextCtx);
@@ -147,9 +210,9 @@ export default function turnFold(pi: ExtensionAPI): void {
       mode,
     });
     if (!nextCtx.ui) return;
-    nextCtx.ui.setHiddenThinkingLabel?.("");
     const fg = nextCtx.ui.theme?.fg?.bind(nextCtx.ui.theme);
     nextCtx.ui.setWorkingIndicator?.({ frames: FRAMES.map((f) => (fg ? fg("accent", f) : f)), intervalMs: FRAME_MS });
+    nextCtx.ui.setHiddenThinkingLabel?.("");
   });
 
   pi.on("message_start", (e: any) => {
@@ -164,6 +227,11 @@ export default function turnFold(pi: ExtensionAPI): void {
   const onMessage = (e: any, end: boolean): void => {
     if (e?.message?.role !== "assistant") return;
     const { timestamp, content } = e.message;
+    if (!end) {
+      const ev = e.assistantMessageEvent as any;
+      const usage = ev?.partial?.usage ?? ev?.usage;
+      if (usage && typeof usage.output === "number") session?.setOutputTokens(usage.output);
+    }
     if (end) session?.endAssistantMessage(timestamp, content);
     else session?.updateAssistantMessage(timestamp, content);
     updateStatus();
@@ -189,29 +257,46 @@ export default function turnFold(pi: ExtensionAPI): void {
   pi.registerEntryRenderer<{ id: string }>("turn-fold-summary", (entry, options, theme) => {
     const id = entry.data?.id;
     if (!id) return undefined;
-    syncHints(options);
     return foldEntry({
-      id, key: `summary:${id}`, theme, resolve, expanded: options.expanded, expandedIds,
-      head: (view, open) => (view ? formatSummaryLine(view, { live: view.live, expanded: open, style: theme, hint: hints.expand }) : undefined),
+      id, key: `summary:${id}`, theme, resolve, cwd, expanded: options.expanded, expandedIds, togglable: true,
+      // One bar per turn: present tense while it runs, past tense once it settles.
+      head: (view, open, canOpen) => {
+        if (!view) return undefined;
+        const line = formatTurnLine(view, theme);
+        if (!line || !canOpen) return line;
+        return `${line} ${theme.fg("dim", open ? "▾" : "▸")}`;
+      },
     });
   });
 
-  pi.registerEntryRenderer<{ id: string; duration: number; finishedAt: number; aborted?: boolean; stats?: TurnStats }>(
-    "turn-fold-duration",
-    (entry, options, theme) => {
-      syncHints(options);
-      const duration = Number(entry.data?.duration);
-      if (!Number.isFinite(duration)) return undefined;
-      return foldEntry({
-        id: String(entry.data?.id ?? ""), key: `duration:${entry.data?.id}`, theme, resolve, expanded: options.expanded, expandedIds, togglable: true,
-        head: (_view, open, canOpen) => formatDurationLine(duration, Boolean(entry.data?.aborted), theme, entry.data?.stats, canOpen && !open ? hints.expand : undefined),
-      });
-    },
-  );
+  // Duration entries are the sum of the bar's past tense: the summary entry renders the bar
+  // when it exists, and this one only covers turns that never got a summary entry (pre-v3
+  // sessions, or a turn aborted before its first assistant step).
+  pi.registerEntryRenderer<{ id: string }>("turn-fold-duration", (entry, _options, theme) => {
+    const id = String(entry.data?.id ?? "");
+    if (!id || session?.hasSummary(id)) return undefined;
+    const view = resolve(id);
+    return view ? lines(() => [formatTurnLine(view, theme) ?? ""]) : undefined;
+  });
 
-  pi.registerMarkdownTransformer(() => "", { messageTypes: ["assistant-thinking"] });
-
+  /** Folded tools contribute no rows: the live line is the single trace while a turn runs. */
   pi.registerToolRenderer((toolName: string, next: () => ToolRenderers | undefined) =>
-    mode === "compact" || isReadOnlyTool(toolName) ? BLANK : isKnownTool(toolName) ? compactTool(toolName) : next(),
+    shouldSummarize(toolName, mode)
+      ? hiddenTool()
+      : isKnownTool(toolName) ? compactTool(toolName) : next(),
   );
+
+  // Claude Code's assistant answer is prefixed with a green `⏺`. The markdown transformer is
+  // the only hook for that text, so the bullet stays part of the first paragraph: a heading,
+  // list, fence, quote or table at the top would otherwise swallow it (and break the block),
+  // so those answers go without. Adding it while streaming keeps it from popping in late.
+  pi.registerMarkdownTransformer((markdown, context) => {
+    if (context.messageType !== "assistant" || !markdown.trim() || startsBlock(markdown)) return markdown;
+    // Raw ANSI: 32m for the bullet, reset so the answer body stays default.
+    return markdown.replace(/^(\s*)/, `$1\x1b[32m⏺\x1b[0m `);
+  }, { messageTypes: ["assistant"] });
+
+  // Thinking renders inline above the answer; the expanded fold carries the same text,
+  // so the transcript keeps only the collapsed summary.
+  pi.registerMarkdownTransformer(() => "", { messageTypes: ["assistant-thinking"] });
 }

@@ -7,7 +7,9 @@ import {
   isReadOnlyTool,
   kindOf,
   mcpLabel,
-  presentVerb,
+  presentVerbFor,
+  pastVerbFor,
+  PAST_VERBS,
   resultPreview,
   resultText,
   shortLabel,
@@ -25,10 +27,10 @@ describe("tool catalog", () => {
     expect(isReadOnlyTool("edit")).toBe(false);
   });
 
-  test("smart mode folds exploration only; compact folds everything", () => {
+  test("smart mode folds exploration and bash; compact folds everything", () => {
     expect(shouldSummarize("read", "smart")).toBe(true);
     expect(shouldSummarize("ls", "smart")).toBe(true);
-    expect(shouldSummarize("bash", "smart")).toBe(false);
+    expect(shouldSummarize("bash", "smart")).toBe(true);
     expect(shouldSummarize("edit", "smart")).toBe(false);
     expect(shouldSummarize("bash", "compact")).toBe(true);
     expect(shouldSummarize("read", "off")).toBe(false);
@@ -58,8 +60,10 @@ describe("tool catalog", () => {
 
   test("display names and MCP labels", () => {
     expect(displayName("edit")).toBe("Update");
-    expect(displayName("web_search")).toBe("WebSearch");
-    expect(displayName("fetch_content")).toBe("WebFetch");
+    expect(displayName("grep")).toBe("Search");
+    expect(displayName("find")).toBe("Search");
+    expect(displayName("web_search")).toBe("Web Search");
+    expect(displayName("fetch_content")).toBe("Fetch");
     expect(displayName("apply_patch")).toBe("Patch");
     expect(displayName("todo")).toBe("Todo");
     expect(mcpLabel("mcp__github__search_repos")).toBe("github · search_repos");
@@ -67,15 +71,12 @@ describe("tool catalog", () => {
     expect(mcpLabel("plain")).toBe("plain");
   });
 
-  test("present-tense verbs for the status bar", () => {
-    expect(presentVerb("read")).toBe("Reading");
-    expect(presentVerb("grep")).toBe("Searching for");
-    expect(presentVerb("ls")).toBe("Listing");
-    expect(presentVerb("edit")).toBe("Updating");
-    expect(presentVerb("write")).toBe("Writing");
-    expect(presentVerb("bash")).toBe("Running");
-    expect(presentVerb("subagent")).toBe("Running agent");
-    expect(presentVerb("mcp__fs__read")).toBe("Calling");
+  test("picks stable turn verbs from Claude Code's lists", () => {
+    expect(PAST_VERBS).toEqual(["Baked", "Brewed", "Churned", "Cogitated", "Cooked", "Crunched", "Sautéed", "Worked"]);
+    expect(PAST_VERBS).toContain(pastVerbFor("turn-1"));
+    expect(pastVerbFor("turn-1")).toBe(pastVerbFor("turn-1"));
+    expect(presentVerbFor("turn-1").endsWith("…")).toBe(false);
+    expect(presentVerbFor("turn-1")).toBe(presentVerbFor("turn-1"));
   });
 
   test("call labels pick the useful argument", () => {

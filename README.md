@@ -1,36 +1,46 @@
 # tui-turn-fold
 
-A [pi](https://pi.dev) extension that keeps the transcript quiet: progress lives in one line at the bottom, and each turn leaves one settled line in the scrollback. Details are one click (or `ctrl+o`) away.
+A [pi](https://pi.dev) extension that keeps the transcript quiet: progress lives in one line at the bottom, and each turn collapses into one Claude Code-style turn bar that starts as a stopwatch and settles into a ledger line. Details are one click (or `ctrl+o`) away.
 
 ```text
-… tool rows, unchanged …
-✻ Worked for 2m 14s · 3 commands · 1 failed · 12 files read (ctrl+o to expand)
+… assistant text and edit rows …
+✻ Deliberating… (5s) · Reading 1 file              ← the turn's one bar, live from its first step
+⏺ 前两行是 alpha、beta。
+✻ Cogitated for 12s · Thought for 5s, Read session.ts · done 1:42 PM  ← the same bar, settled
 
-✻ Reading src/session.ts · 12s · esc to interrupt     ← pinned above the editor
+✻ Deliberating… (12s · ↓ 202 tokens · thinking)   ← pinned above the editor
 > _
 ```
 
-Expanded ledger line:
+Expanded bar (`ctrl+o` opens the action list, one line per action; click an action's arrow for its detail):
 
 ```text
-✻ Worked for 2m 14s · 3 commands · 1 failed · 12 files read
-  ⏺ Read (src/session.ts)
-    ⎿  Read 587 lines in 0.3s
-  ⏺ Grep (turn-fold-summary)
-    ⎿  Found 4 matches in 2 files
+✻ Cogitated for 12s · Read session.ts · done 1:42 PM ▾
+  ⏺ Search(turn-fold-summary)                       ▸
+  ⏺ Read(src/session.ts)                            ▸
+  Let me check how the session state machine picks…  ▸
+```
+
+With the read detail opened:
+
+```text
+  ⏺ Read(src/session.ts)                            ▾
+    ⎿  Read 587 lines
+       12: import { TurnFoldSession } from "./session.ts";
 ```
 
 ## What it does
 
-- **Two lines total** — one live line above the editor (`Reading src/session.ts · 12s · esc`) and one settled line per turn in the scrollback. No live fold line at the top of a turn to scroll out of sight.
-- **Settled ledger** — the final line shows at most three counts (`3 commands · 1 failed · 12 files read`), with failures in red. The detail is hidden until `ctrl+o` or a click.
-- **Thinking folded** — thinking blocks are hidden; while the model thinks, the bottom line shows its phase (`Thinking more… · 24s · esc`).
-- **Compact tool rows** — known tools render as a single `⏺ Update(src/auth.ts)` row with a one-line result preview instead of a bordered panel.
-- **Persisted folds** — the settled line is a custom session entry, so reopening the session keeps it and its expandable detail. Nothing enters the LLM context.
+- **One bar per turn, two tenses** — the bar above the answer appears at the turn's first assistant step and runs as a stopwatch (`✻ Deliberating… (5s)`); on settle the same line switches to the past (`✻ Cogitated for 12s · … · done 1:42 PM`). Nothing else is written to the scrollback.
+- **Orca's turn bar** — past-tense verb, turn duration, up to three ledger facts and the wall-clock finish time. While running, the bar names the work in present tense (`Reading 1 file`) and appends the latest call's target, so the clock and the work share one line. Aborted turns read `∷ Interrupted after 3s`.
+- **Name the call, not the count** — a lone call shows what it touched (`Read session.ts`, `Ran npm test`), and a failed one flips the verb (`Tried to read session.ts · 1 failed`). Several calls collapse into category counts (`searched for 1 pattern, read 1 file, listed 1 directory`).
+- **Thinking folded away** — pi's `Thinking...` placeholder is suppressed; the thinking itself is one row in the expanded bar (`ctrl+o` or click), capped to the newest 12 blocks, 40 lines per block and 300 characters per line, and the settled bar says `Thought for 4s`.
+- **Compact tool rows** — known tools render as a single `⏺ Update(src/auth.ts)` row; edits and writes show Claude Code's `Added 1 line` header plus the numbered diff/content.
+- **Persisted bars** — the bar is a custom session entry, so reopening the session keeps it and its expandable detail. The entry stores ids and previews, not copies of thinking text or tool output; expanding rehydrates the real result from the session messages. Nothing enters the LLM context.
 
 ## Behavior
 
-Exploration tools (`read`, `grep`, `find`, `ls`) hide their own rows and are counted in the settled line; action tools (`edit`, `bash`, …) stay as compact rows; unknown tools keep their own renderer. Folding is always on — the extension registers no slash command. Sessions that recorded a `compact` config still render compact; old `off` configs fall back to `smart`.
+Exploration tools (`read`, `grep`, `find`, `ls`) and `bash` leave no rows of their own: the bar is their only trace during the turn, and it expands into a one-line-per-action list with the newest step first. Clicking the bar or `ctrl+o` opens that list; clicking an action row's `▸` opens that action's real result or thinking, and `▾` closes it. Edits and writes keep compact rows with their diff, and unknown tools keep their own renderer. Folding is always on — the extension registers no slash command. Sessions that recorded a `compact` config still render compact; old `off` configs fall back to `smart`.
 
 ## Install
 
@@ -56,9 +66,9 @@ pi install ./tui-turn-fold
 | --- | --- |
 | `src/index.ts` | Pi host adapter: events, status line, entry and tool renderers. |
 | `src/session.ts` | Turn state machine: streaming, tool routing, thinking clocks, cached views, persisted entries. |
-| `src/format.ts` | Tool catalog and pure memoized formatting: fold lines, tool rows, durations, ledger stats. |
+| `src/format.ts` | Tool catalog and pure memoized formatting: the turn bar, tool rows, durations. |
 
-It hooks `message_start` / `message_update` / `message_end`, `tool_execution_start` / `tool_execution_end` and `agent_settled`. The bottom line is driven by `setWorkingMessage`; on settle the extension writes `turn-fold-final` (detail) and `turn-fold-duration` (the one-line ledger) custom entries. Old `turn-fold-summary` entries still render for existing sessions, but no new ones are written. Thinking is hidden with a `assistant-thinking` markdown transformer; tool rows are replaced with `registerToolRenderer`.
+It hooks `message_start` / `message_update` / `message_end`, `tool_execution_start` / `tool_execution_end` and `agent_settled`. The bottom line is driven by `setWorkingMessage`; the extension places `turn-fold-summary` at the turn's first assistant step (the bar, live from then on, showing the current work and then the settled ledger) and on settle writes `turn-fold-final` (detail, with `msgs` pointing at the assistant messages whose thinking it shows) and `turn-fold-duration` (the ledger facts, for bar-less legacy turns). Old entries from earlier versions still render. Thinking is kept out of the transcript by blanking pi's `assistant-thinking` markdown and clearing its `Thinking...` label with `setHiddenThinkingLabel("")`; the text itself is shown only in the expanded bar. Folded tool rows are replaced with empty `registerToolRenderer` components; edits, writes and unknown tools keep their renderers.
 
 ## Development
 

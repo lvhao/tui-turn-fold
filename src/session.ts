@@ -3,13 +3,17 @@
  * cached views, and persisted turn-fold-final / turn-fold-duration entries.
  */
 import {
-  callLabel, cleanLine, resultPreview, shortLabel, shouldSummarize, thinkingPhase, turnStats,
+  callLabel, isFolded, resultPreview, shortLabel, shouldSummarize, turnStats,
   type Call, type FoldMode, type RunningTool, type SegmentView,
 } from "./format.ts";
 
-export type StatusInfo =
-  | { kind: "thinking"; label: string; elapsedMs: number; thinkingMs: number }
-  | { kind: "tool"; name: string; label: string; elapsedMs: number; toolMs: number };
+export type StatusInfo = {
+  id: string; elapsedMs: number; thinkingMs: number; outputTokens: number;
+  /** A thinking block is open right now: Claude Code's byline says `thinking`, not `thought for`. */
+  thinkingActive: boolean;
+  /** When the last thinking block closed; the byline shows its duration for 2s, like Claude Code. */
+  thinkingEndedAt?: number;
+};
 
 export type SessionDeps = {
   appendEntry: (customType: string, data: unknown) => void;
@@ -20,41 +24,65 @@ export type SessionDeps = {
   mode?: FoldMode;
 };
 
-type LiveTool = RunningTool & { startedAt: number };
+type LiveTool = RunningTool & { startedAt: number; args?: unknown };
 type Turn = {
   id: string; startedAt: number; mode: FoldMode; closed: boolean; finished: boolean; hadActivity: boolean; view?: SegmentView;
-  calls: Call[]; running: Map<string, LiveTool>; pending: Set<string>; done: Set<string>; thoughts: string[];
-  thinkingMs: number; thinkingFrom?: number; msgTs?: number; msgStartedAt: number; msgThinkingMs: number;
-  blockCount: number; tail: number; lastText?: string;
+  calls: Call[]; running: Map<string, LiveTool>; pending: Set<string>; done: Set<string>; thoughts: string[]; msgs: number[];
+  thinkingMs: number; thinkingFrom?: number; thinkingEndedAt?: number; msgTs?: number; outputTokens: number;
+  blockCount: number; tail: number; lastText?: string; summaryPlaced: boolean; endedAt?: number; aborted: boolean;
 };
 
-const MAX_THOUGHTS = 10, THOUGHT_CHARS = 200;
 const activeMs = (now: number, from?: number): number => (from === undefined ? 0 : Math.max(0, now - from));
 const num = (v: unknown, fallback = 0): number => (typeof v === "number" ? v : fallback);
-const pick = (v: SegmentView) => ({ calls: v.calls, thoughts: v.thoughts, thinkingMs: v.thinkingMs, durationMs: v.durationMs });
 
-/** Scan from the tail so huge thinking blocks only clean the last 10 lines. */
-function thinkingLines(text: string): string[] {
+/** What a reload pulls out of the session messages to rebuild one fold. */
+type Rehydrate = {
+  wantedTs: Set<number>; wantedCalls: Set<string>;
+  thinking: Map<number, string[]>; args: Map<string, unknown>; results: Map<string, unknown>;
+};
+const emptyRehydrate = (wantedTs = new Set<number>(), wantedCalls = new Set<string>()): Rehydrate =>
+  ({ wantedTs, wantedCalls, thinking: new Map(), args: new Map(), results: new Map() });
+const needsPayload = (v: SegmentView): boolean =>
+  Boolean(v.msgs?.length && !v.thoughts.length)
+  || v.calls.some((c) => c.id && (c.args === undefined || c.result === undefined));
+
+/** The persisted slice of a view: ids and previews, never thinking text or tool output. */
+const persistedView = (v: SegmentView) => ({
+  // Tool arguments and results stay in the session messages; the entry only keeps the ids and previews.
+  calls: v.calls.map(({ name, label, ms, error, preview, folded, id }) => ({ name, label, ms, error, preview, folded, id })),
+  thinkingMs: v.thinkingMs, durationMs: v.durationMs,
+});
+
+/** True once the turn has something the fold would show. */
+const hasFoldable = (turn: Turn): boolean =>
+  turn.thoughts.length > 0 || turn.thinkingMs > 0 || turn.calls.some(isFolded)
+  || turn.running.size > 0 || turn.pending.size > 0;
+
+/** Raw thinking blocks of a persisted assistant message, in order. */
+function thinkingBlocks(content: any): string[] {
   const out: string[] = [];
-  for (let end = text.length; end > 0 && out.length < MAX_THOUGHTS; ) {
-    const nl = text.lastIndexOf("\n", end - 1);
-    const line = cleanLine(text.slice(nl + 1, end));
-    if (line) out.push(line.length > THOUGHT_CHARS ? `${line.slice(0, THOUGHT_CHARS - 1)}…` : line);
-    end = nl;
+  for (const block of Array.isArray(content) ? content : []) {
+    if (block?.type === "thinking") out.push(String(block.thinking ?? ""));
   }
-  return out.reverse();
+  return out;
 }
+
+/** The settled facts a duration entry carries, for the bar and for legacy finals. */
+type TurnMeta = { durationMs: number; endedAt?: number; aborted?: boolean; stats?: any };
 
 /** v1/v2 entries predate `turn-fold-final` v3 and may still carry live state. */
 function normalizeFinal(d: any): SegmentView {
   const running: any[] = Array.isArray(d?.runningCalls) ? d.runningCalls : [];
   const legacy = d?.v !== 3 && (Boolean(d?.thinkingActive) || running.length > 0);
   return {
+    id: d?.id === undefined ? undefined : String(d.id),
     calls: Array.isArray(d?.calls) ? d.calls : [], thoughts: Array.isArray(d?.thoughts) ? d.thoughts : [],
+    msgs: Array.isArray(d?.msgs) ? d.msgs : undefined,
     thinkingMs: num(d?.thinkingMs), durationMs: num(d?.durationMs, num(d?.duration)),
     live: legacy, thinkingActive: legacy && Boolean(d?.thinkingActive), thinkingSegmentMs: num(d?.thinkingSegmentMs),
     running: legacy ? running.map((c) => ({ name: String(c.name ?? "tool"), label: String(c.label ?? ""), folded: true })) : [],
-    summary: typeof d?.summary === "string" ? d.summary : undefined,
+    summary: typeof d?.summary === "string" ? d.summary : undefined, settled: true,
+    endedAt: typeof d?.endedAt === "number" ? d.endedAt : undefined, aborted: Boolean(d?.aborted),
   };
 }
 
@@ -65,6 +93,8 @@ export class TurnFoldSession {
   private turnById = new Map<string, Turn>();
   private turnByTool = new Map<string, Turn>();
   private finals = new Map<string, SegmentView>();
+  private metas = new Map<string, TurnMeta>();
+  private summaries = new Set<string>();
   private indexed = 0;
   private indexedTail: any;
 
@@ -74,6 +104,11 @@ export class TurnFoldSession {
   }
 
   setMode(mode: FoldMode): void { this.mode = mode; }
+
+  setOutputTokens(tokens: number): void {
+    const turn = this.currentTurn();
+    if (turn && Number.isFinite(tokens) && tokens >= 0) turn.outputTokens = tokens;
+  }
 
   startUserMessage(): void {
     const last = this.currentTurn();
@@ -86,8 +121,13 @@ export class TurnFoldSession {
     if (known) return known;
     const turn = this.currentTurn() ?? this.createTurn();
     this.closeThinking(turn);
+    if (typeof timestamp === "number" && !turn.msgs.includes(timestamp)) turn.msgs.push(timestamp);
+    // pi appends the assistant message entry after message_end, so placing the fold now puts
+    // it above this step's thinking/tools and answer. The line is live from the turn's first
+    // assistant step on, instead of appearing only once the turn settles.
+    this.placeSummary(turn);
     return Object.assign(turn, {
-      msgTs: timestamp, msgStartedAt: this.deps.now(), msgThinkingMs: 0,
+      msgTs: timestamp,
       blockCount: 0, tail: 0, lastText: undefined, hadActivity: true, view: undefined,
     });
   }
@@ -107,6 +147,12 @@ export class TurnFoldSession {
     const turn = this.byTs(timestamp);
     if (!turn || turn.finished) return;
     this.closeThinking(turn);
+    // The final answer's message is the one with text and no tool call. pi emits `message_end`
+    // before it appends the message entry (agent-session.js: extension event, then
+    // `appendMessage`), so an entry placed here lands above the answer.
+    if (Array.isArray(content) && !content.some((b) => b?.type === "toolCall")
+      && content.some((b) => b?.type === "text" && String(b.text ?? "").trim())
+      && hasFoldable(turn)) this.placeSummary(turn);
     this.maybeFinish(turn);
   }
 
@@ -117,7 +163,7 @@ export class TurnFoldSession {
     turn.pending.delete(id);
     turn.done.delete(id);
     turn.running.set(id, {
-      name, label: shortLabel(name, callLabel(name, args), this.cwd),
+      name, label: shortLabel(name, callLabel(name, args), this.cwd), args,
       folded: shouldSummarize(name, turn.mode), startedAt: now,
     });
     this.turnByTool.set(id, turn);
@@ -132,12 +178,13 @@ export class TurnFoldSession {
     turn.running.delete(id);
     turn.pending.delete(id);
     turn.done.add(id);
-    const ms = typeof durationMs === "number" ? durationMs : tool ? Math.max(0, this.deps.now() - tool.startedAt) : undefined;
+    let ms = durationMs;
+    if (typeof ms !== "number") ms = tool ? Math.max(0, this.deps.now() - tool.startedAt) : undefined;
     turn.hadActivity = true;
     turn.view = undefined;
     turn.calls.push({
-      name: name || tool?.name || "tool", label: tool?.label ?? "", ms,
-      error: Boolean(isError), preview: isError ? "" : resultPreview(result),
+      id, name: name || tool?.name || "tool", label: tool?.label ?? "", ms, args: tool?.args, result,
+      error: Boolean(isError), preview: resultPreview(result),
       folded: tool?.folded ?? shouldSummarize(name, turn.mode),
     });
     this.maybeFinish(turn);
@@ -145,7 +192,9 @@ export class TurnFoldSession {
 
   settle(aborted: boolean): void {
     const at = this.deps.now();
-    this.turns.forEach((turn, i) => this.finish(turn, at, aborted && i === this.turns.length - 1));
+    this.turns.forEach((turn, i) => {
+      this.finish(turn, at, aborted && i === this.turns.length - 1);
+    });
     this.turns = [];
     this.turnById.clear();
     this.turnByTool.clear();
@@ -158,30 +207,131 @@ export class TurnFoldSession {
     let entries: any[];
     try { entries = this.deps.getEntries() ?? []; } catch { return undefined; }
     if (entries.length < this.indexed || (this.indexed > 0 && entries[this.indexed - 1] !== this.indexedTail)) this.indexed = 0;
+    this.syncEntries(entries);
+    const final = this.finals.get(id);
+    if (final) return final;
+    const meta = this.metas.get(id);
+    return meta ? this.metaView(id, meta) : undefined;
+  }
+
+  /** True when the turn already has a summary bar; its duration entry then stays silent. */
+  hasSummary(id: string): boolean {
+    if (this.summaries.has(id)) return true;
+    try { this.syncEntries(this.deps.getEntries() ?? []); } catch { return false; }
+    return this.summaries.has(id);
+  }
+
+  /** A turn without a final still gets a bar: the duration entry carries everything it needs. */
+  private metaView(id: string, meta: TurnMeta): SegmentView {
+    return {
+      id, calls: [], thoughts: [], thinkingMs: 0, durationMs: meta.durationMs, live: false,
+      thinkingActive: false, thinkingSegmentMs: 0, running: [], settled: true,
+      endedAt: meta.endedAt, aborted: meta.aborted, stats: meta.stats,
+    };
+  }
+
+  /**
+   * Index new session entries; thinking text, tool arguments and results stay in the
+   * messages, so a fold only stores their ids and rehydrates on reload.
+   */
+  private syncEntries(entries: any[]): void {
+    const wantedTs = new Set<number>(), wantedCalls = new Set<string>();
+    for (let i = this.indexed; i < entries.length; i++) {
+      const e = entries[i];
+      if (e?.type === "custom" && e.customType === "turn-fold-summary" && e.data?.id !== undefined) {
+        this.summaries.add(String(e.data.id));
+      }
+      if (e?.type !== "custom" || e.customType !== "turn-fold-final") continue;
+      if (Array.isArray(e.data?.msgs)) for (const ts of e.data.msgs) if (typeof ts === "number") wantedTs.add(ts);
+      if (Array.isArray(e.data?.calls)) for (const c of e.data.calls) if (typeof c?.id === "string") wantedCalls.add(c.id);
+    }
+    const payload = emptyRehydrate(wantedTs, wantedCalls);
+    const touched: string[] = [];
     while (this.indexed < entries.length) {
       const e = entries[this.indexed++];
-      if (e?.type === "custom" && e.customType === "turn-fold-final" && e.data?.id !== undefined) {
-        this.finals.set(String(e.data.id), normalizeFinal(e.data));
+      if (e?.type === "message") {
+        this.collectPayload(e.message, payload);
+      } else if (e?.type === "custom" && e.customType === "turn-fold-duration" && e.data?.id !== undefined) {
+        this.metas.set(String(e.data.id), {
+          durationMs: num(e.data.duration, num(e.data.durationMs)),
+          endedAt: typeof e.data.finishedAt === "number" ? e.data.finishedAt : undefined,
+          aborted: Boolean(e.data.aborted), stats: e.data.stats,
+        });
+      } else if (e?.type === "custom" && e.customType === "turn-fold-final" && e.data?.id !== undefined) {
+        const view = normalizeFinal(e.data);
+        if (view.msgs) view.thoughts = view.msgs.flatMap((ts) => (payload.thinking.get(ts) ?? []).map((t) => t.trim()).filter(Boolean));
+        const id = String(e.data.id);
+        touched.push(id);
+        this.finals.set(id, view);
+      }
+    }
+    for (const id of touched) {
+      const view = this.finals.get(id)!;
+      for (const call of view.calls) {
+        if (!call.id) continue;
+        if (call.args === undefined) call.args = payload.args.get(call.id);
+        if (call.result === undefined) call.result = payload.results.get(call.id);
+      }
+      // A final indexed after its messages were consumed (placed mid-turn, indexed on reload)
+      // gets nothing from this window, so read the earlier entries for its ids.
+      if (needsPayload(view)) this.rehydrate(view, entries);
+      const meta = this.metas.get(id);
+      if (meta) {
+        if (view.endedAt === undefined) view.endedAt = meta.endedAt;
+        if (view.aborted === undefined) view.aborted = meta.aborted;
+        if (!view.durationMs) view.durationMs = meta.durationMs;
+        if (!view.stats) view.stats = meta.stats;
       }
     }
     this.indexedTail = entries.at(-1);
-    return this.finals.get(id);
   }
 
-  /** Newest running tool in any open turn, else the current turn's thinking clock. */
+  /** Fill one view from the whole entry log, for a final that arrived late. */
+  private rehydrate(view: SegmentView, entries: any[]): void {
+    const ids = view.calls.map((c) => c.id).filter((id): id is string => Boolean(id));
+    const payload = emptyRehydrate(new Set(view.msgs ?? []), new Set(ids));
+    for (const e of entries) if (e?.type === "message") this.collectPayload(e.message, payload);
+    if (view.msgs) {
+      const thoughts = view.msgs.flatMap((ts) => (payload.thinking.get(ts) ?? []).map((t) => t.trim()).filter(Boolean));
+      if (thoughts.length) view.thoughts = thoughts;
+    }
+    for (const call of view.calls) {
+      if (!call.id) continue;
+      if (call.args === undefined) call.args = payload.args.get(call.id);
+      if (call.result === undefined) call.result = payload.results.get(call.id);
+    }
+  }
+
+  /** Pull the wanted thinking blocks, tool arguments and tool results out of one message. */
+  private collectPayload(msg: any, p: Rehydrate): void {
+    if (msg?.role === "toolResult") {
+      if (p.wantedCalls.has(msg.toolCallId)) p.results.set(msg.toolCallId, msg);
+      return;
+    }
+    if (msg?.role !== "assistant") return;
+    if (typeof msg.timestamp === "number" && p.wantedTs.has(msg.timestamp)) {
+      p.thinking.set(msg.timestamp, thinkingBlocks(msg.content));
+    }
+    if (!Array.isArray(msg.content)) return;
+    for (const block of msg.content) {
+      if (block?.type === "toolCall" && p.wantedCalls.has(block.id)) p.args.set(block.id, block.arguments);
+    }
+  }
+
+  /** Newest open turn: what Claude Code's spinner describes, start to settle. */
   status(): StatusInfo | undefined {
     const now = this.deps.now();
-    let latest: LiveTool | undefined;
-    for (const turn of this.turns) {
-      if (turn.finished) continue;
-      for (const tool of turn.running.values()) if (!latest || tool.startedAt >= latest.startedAt) latest = tool;
-    }
-    if (latest) return { kind: "tool", name: latest.name, label: latest.label, elapsedMs: Math.max(0, now - latest.startedAt), toolMs: Math.max(0, now - latest.startedAt) };
     for (let i = this.turns.length - 1; i >= 0; i--) {
       const turn = this.turns[i];
-      if (turn.finished || turn.thinkingFrom === undefined) continue;
-      const thinkingMs = turn.msgThinkingMs + activeMs(now, turn.thinkingFrom);
-      return { kind: "thinking", label: thinkingPhase(thinkingMs), elapsedMs: Math.max(0, now - turn.msgStartedAt), thinkingMs };
+      if (turn.finished) continue;
+      return {
+        id: turn.id,
+        elapsedMs: Math.max(0, now - turn.startedAt),
+        thinkingMs: turn.thinkingMs + activeMs(now, turn.thinkingFrom),
+        outputTokens: turn.outputTokens,
+        thinkingActive: turn.thinkingFrom !== undefined,
+        thinkingEndedAt: turn.thinkingEndedAt,
+      };
     }
     return undefined;
   }
@@ -225,23 +375,22 @@ export class TurnFoldSession {
       return;
     }
     if (block.type !== "thinking") return;
-    const text = String(block.thinking ?? ""), lines = thinkingLines(text);
+    const text = String(block.thinking ?? "");
     if (isLast) {
       turn.lastText = text;
-      if (turn.tail > 0) turn.thoughts.splice(turn.thoughts.length - turn.tail);
-      turn.tail = lines.length;
+      // The last block is re-learned on every streaming update: replace it, don't append.
+      if (turn.tail > 0) { turn.thoughts.pop(); turn.tail = 0; }
     }
-    turn.thoughts.push(...lines);
-    if (!isLast) turn.tail = 0;
-    if (turn.thoughts.length > MAX_THOUGHTS) turn.thoughts.splice(0, turn.thoughts.length - MAX_THOUGHTS);
+    const body = text.trim();
+    if (body) { turn.thoughts.push(body); turn.tail = isLast ? 1 : 0; }
   }
 
   private createTurn(): Turn {
     const now = this.deps.now();
     const turn: Turn = {
       id: this.deps.nextId(), startedAt: now, mode: this.mode, calls: [], running: new Map(), pending: new Set(), done: new Set(),
-      thoughts: [], thinkingMs: 0, msgStartedAt: now, msgThinkingMs: 0, blockCount: 0, tail: 0,
-      closed: false, finished: false, hadActivity: false,
+      thoughts: [], msgs: [], thinkingMs: 0, outputTokens: 0, blockCount: 0, tail: 0,
+      closed: false, finished: false, hadActivity: false, summaryPlaced: false, aborted: false,
     };
     this.turns.push(turn);
     this.turnById.set(turn.id, turn);
@@ -250,26 +399,46 @@ export class TurnFoldSession {
 
   private closeThinking(turn: Turn, at?: number): void {
     if (turn.thinkingFrom === undefined) return;
-    const dt = activeMs(at ?? this.deps.now(), turn.thinkingFrom);
-    turn.thinkingMs += dt;
-    turn.msgThinkingMs += dt;
+    const endedAt = at ?? this.deps.now();
+    turn.thinkingMs += activeMs(endedAt, turn.thinkingFrom);
     turn.thinkingFrom = undefined;
+    turn.thinkingEndedAt = endedAt;
     turn.view = undefined;  }
+
+  /** Place the turn's summary entry once; it is live from the turn's first assistant step. */
+  private placeSummary(turn: Turn): void {
+    if (turn.summaryPlaced || turn.finished || turn.mode === "off") return;
+    turn.summaryPlaced = true;
+    this.summaries.add(turn.id);
+    this.deps.appendEntry("turn-fold-summary", { id: turn.id });
+  }
 
   private finish(turn: Turn, endedAt: number, aborted: boolean): void {
     if (turn.finished) return;
     this.closeThinking(turn, endedAt);
-    for (const tool of turn.running.values()) {
-      turn.calls.push({ name: tool.name, label: tool.label, ms: Math.max(0, endedAt - tool.startedAt), error: false, preview: "interrupted", folded: tool.folded });
+    for (const [id, tool] of turn.running) {
+      turn.calls.push({
+        id, name: tool.name, label: tool.label, args: tool.args, ms: Math.max(0, endedAt - tool.startedAt),
+        error: false, preview: "interrupted", folded: tool.folded,
+      });
     }
     turn.running.clear();
     turn.pending.clear();
+    if (hasFoldable(turn)) this.placeSummary(turn);
+    turn.endedAt = endedAt;
+    turn.aborted = aborted;
     turn.finished = true;
     if (turn.mode === "off") return;
-    if (turn.thoughts.length > 0 || turn.thinkingMs > 0 || turn.calls.some((c) => c.folded !== false)) {
+    if (hasFoldable(turn)) {
       const view = this.view(turn, endedAt, false);
+      view.settled = true;
+      // Keep the ledger facts the duration entry records on the in-memory final too, so
+      // resolving a live session and reloading it render the same bar.
+      view.stats = turnStats(turn.calls);
       this.finals.set(turn.id, view);
-      this.deps.appendEntry("turn-fold-final", { v: 3, id: turn.id, turnId: turn.id, ...pick(view) });
+      this.deps.appendEntry("turn-fold-final", {
+        v: 3, id: turn.id, turnId: turn.id, ...persistedView(view), msgs: [...turn.msgs], endedAt, aborted,
+      });
     }
     if (turn.hadActivity) {
       this.deps.appendEntry("turn-fold-duration", {
@@ -286,11 +455,15 @@ export class TurnFoldSession {
     const active = live ? activeMs(at, turn.thinkingFrom) : 0, running = live ? [...turn.running.values()] : [];
     const fold = live && (turn.thinkingFrom !== undefined || running.some((t) => t.folded));
     const next: SegmentView = {
+      id: turn.id,
       calls: live ? turn.calls : [...turn.calls], thoughts: live ? turn.thoughts : [...turn.thoughts],
       thinkingMs: turn.thinkingMs + active, durationMs: Math.max(0, at - turn.startedAt),
       live: fold, thinkingActive: fold && turn.thinkingFrom !== undefined, thinkingSegmentMs: active,
-      running: fold ? running.map(({ name, label, folded }) => ({ name, label, folded })) : [],
+      running: fold ? running.map(({ name, label, folded }) => ({ name, label, folded })) : [], settled: false,
+      endedAt: live ? undefined : turn.endedAt, aborted: turn.aborted,
     };
-    return live ? Object.assign((turn.view ??= next), next) : next;
+    if (!live) return next;
+    if (!turn.view) turn.view = next;
+    return Object.assign(turn.view, next);
   }
 }
