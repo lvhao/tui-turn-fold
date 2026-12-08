@@ -2,6 +2,8 @@
 
 A [pi](https://pi.dev) extension that keeps the transcript quiet: progress lives in one line at the bottom, and each turn collapses into one Claude Code-style turn bar that starts as a stopwatch and settles into a ledger line. Details are one click (or `ctrl+o`) away.
 
+![tui-turn-fold in pi: a single settled turn bar above the answer, tool calls folded into one expandable row each](docs/demo.png)
+
 ```text
 … assistant text and edit rows …
 ✻ Deliberating… (5s) · Reading 1 file              ← the turn's one bar, live from its first step
@@ -59,6 +61,30 @@ Or from a checkout:
 ```bash
 pi install ./tui-turn-fold
 ```
+
+### As a pi plugin
+
+`tui-turn-fold` is a plain pi package: `package.json` declares `"pi": { "extensions": ["./src/index.ts"] }`, so installing the package is enough — no config file, no slash command, no settings to flip.
+
+- **Load order** — it only touches presentation: no tools, no commands, no config. Tool rows go through `registerToolRenderer`, which chains in extension load order (`next()` falls through to the remaining resolvers), so it fills in renderers for known tools and leaves everything else untouched.
+- **Scope** — folding applies to every session in this pi install. Nothing enters the LLM context: bars are custom session entries holding ids and short previews, and expanding rehydrates the real result from session messages.
+- **Turn it off** — `pi -ne` (or uninstalling the package) restores pi's stock transcript; there is no runtime toggle by design.
+- **Version pinning** — `pi install npm:tui-turn-fold@0.1.0` to hold a version. The only runtime peers are pi's own `@earendil-works/pi-coding-agent` and `@earendil-works/pi-tui`.
+- **Coexistence** — for the tools it knows, this package's renderer wins over the rest of the chain; unknown tools and everything it does not fold fall through to `next()`, so other extensions keep their rows.
+
+## Keys
+
+| Key | Action |
+| --- | --- |
+| `ctrl+o` | Open / close the current turn's action list (newest step first). |
+| click the bar | Same as `ctrl+o`. |
+| click an action's `▸` | Open that action's real result or thinking; `▾` closes it. |
+
+## Compatibility
+
+- Requires pi with custom session entries, `registerToolRenderer`, `registerEntryRenderer` and `setHiddenThinkingLabel` (pi `>= 1.8`).
+- Built and tested on macOS; on non-macOS the bullet is `●` instead of `⏺`. The spinner frames pick `xterm-ghostty`-specific glyphs when that terminal is detected.
+- Old entries written by earlier versions still render; sessions that recorded `compact` still render compact, and legacy `off` falls back to `smart`.
 
 ## How it works
 
