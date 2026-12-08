@@ -357,4 +357,21 @@ describe("tool rows", () => {
     expect(formatDurationLine(18000, false, style)).toBe("✻ Worked for 18s");
     expect(formatDurationLine(3000, true, style)).toBe("✻ Interrupted after 3s");
   });
+
+  test("the ledger line shows up to three counts and keeps failures", () => {
+    const stats = { updated: 0, commands: 3, read: 12, searches: 2, listed: 0, failed: 1 };
+    expect(formatDurationLine(134000, false, style, stats, "ctrl+o to expand")).toBe(
+      "✻ Worked for 2m 14s · 3 commands · 1 failed · 12 files read (ctrl+o to expand)",
+    );
+    expect(
+      formatDurationLine(1000, false, style, {
+        updated: 1,
+        commands: 1,
+        read: 0,
+        searches: 0,
+        listed: 0,
+        failed: 0,
+      }),
+    ).toBe("✻ Worked for 1s · 1 file updated · 1 command");
+  });
 });

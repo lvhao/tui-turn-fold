@@ -1,33 +1,11 @@
 /**
- * Turn-fold state machine.
- *
- * The session owns everything that used to live in module globals: turns,
- * segments, tool routing, thinking clocks, persisted fold data, and the live
- * status snapshot. It never imports the Pi runtime, so it runs under `bun test`
- * with a small stub.
+ * Turn-fold state machine: one fold per user turn, incremental stream parsing,
+ * cached views, and persisted turn-fold-final / turn-fold-duration entries.
  */
-import { thinkingPhase, type SegmentView } from "./format.ts";
 import {
-  callLabel,
-  cleanLine,
-  resultPreview,
-  shortLabel,
-  shouldSummarize,
-  type Call,
-  type FoldMode,
-  type RunningTool,
-} from "./tools.ts";
-
-export type SegmentData = {
-  v: 3;
-  id: string;
-  turnId: string;
-  calls: Call[];
-  thoughts: string[];
-  thinkingMs: number;
-  durationMs: number;
-  summary?: string;
-};
+  callLabel, cleanLine, resultPreview, shortLabel, shouldSummarize, thinkingPhase, turnStats,
+  type Call, type FoldMode, type RunningTool, type SegmentView,
+} from "./format.ts";
 
 export type StatusInfo =
   | { kind: "thinking"; label: string; elapsedMs: number; thinkingMs: number }
@@ -42,79 +20,41 @@ export type SessionDeps = {
   mode?: FoldMode;
 };
 
-type Segment = {
-  id: string;
-  turnId: string;
-  assistantTimestamp?: number;
-  startedAt: number;
-  endedAt?: number;
-  calls: Call[];
-  running: Map<string, RunningTool>;
-  /** Tool calls declared by the assistant but not started yet. */
-  pending: Set<string>;
-  done: Set<string>;
-  thoughts: string[];
-  thoughtBlocks: Map<number, string[]>;
-  thinkingMs: number;
-  thinkingStartedAt?: number;
-  thinkingActive: boolean;
-  placed: boolean;
-  finalized: boolean;
-  summary?: string;
-};
-
+type LiveTool = RunningTool & { startedAt: number };
 type Turn = {
-  id: string;
-  startedAt: number;
-  segments: Segment[];
-  currentSegmentId?: string;
-  closed: boolean;
-  settled: boolean;
-  durationEmitted: boolean;
-  hadActivity: boolean;
-  aborted: boolean;
-  mode: FoldMode;
+  id: string; startedAt: number; mode: FoldMode; closed: boolean; finished: boolean; hadActivity: boolean; view?: SegmentView;
+  calls: Call[]; running: Map<string, LiveTool>; pending: Set<string>; done: Set<string>; thoughts: string[];
+  thinkingMs: number; thinkingFrom?: number; msgTs?: number; msgStartedAt: number; msgThinkingMs: number;
+  blockCount: number; tail: number; lastText?: string;
 };
 
-const THOUGHT_LINES = 10;
-const THOUGHT_LINE_CHARS = 200;
+const MAX_THOUGHTS = 10, THOUGHT_CHARS = 200;
+const activeMs = (now: number, from?: number): number => (from === undefined ? 0 : Math.max(0, now - from));
+const num = (v: unknown, fallback = 0): number => (typeof v === "number" ? v : fallback);
+const pick = (v: SegmentView) => ({ calls: v.calls, thoughts: v.thoughts, thinkingMs: v.thinkingMs, durationMs: v.durationMs });
 
+/** Scan from the tail so huge thinking blocks only clean the last 10 lines. */
 function thinkingLines(text: string): string[] {
-  return text
-    .split("\n")
-    .map(cleanLine)
-    .map((line) => (line.length > THOUGHT_LINE_CHARS ? `${line.slice(0, THOUGHT_LINE_CHARS - 1)}…` : line))
-    .filter(Boolean)
-    .slice(-THOUGHT_LINES);
+  const out: string[] = [];
+  for (let end = text.length; end > 0 && out.length < MAX_THOUGHTS; ) {
+    const nl = text.lastIndexOf("\n", end - 1);
+    const line = cleanLine(text.slice(nl + 1, end));
+    if (line) out.push(line.length > THOUGHT_CHARS ? `${line.slice(0, THOUGHT_CHARS - 1)}…` : line);
+    end = nl;
+  }
+  return out.reverse();
 }
 
-function normalizeFinal(data: any): SegmentView {
-  const calls: Call[] = Array.isArray(data?.calls) ? data.calls : [];
-  const thoughts: string[] = Array.isArray(data?.thoughts) ? data.thoughts : [];
-  const runningCalls: Call[] = Array.isArray(data?.runningCalls) ? data.runningCalls : [];
-  const legacyLive = data?.v !== 3 && (!!data?.thinkingActive || runningCalls.length > 0);
-
+/** v1/v2 entries predate `turn-fold-final` v3 and may still carry live state. */
+function normalizeFinal(d: any): SegmentView {
+  const running: any[] = Array.isArray(d?.runningCalls) ? d.runningCalls : [];
+  const legacy = d?.v !== 3 && (Boolean(d?.thinkingActive) || running.length > 0);
   return {
-    calls,
-    thoughts,
-    thinkingMs: typeof data?.thinkingMs === "number" ? data.thinkingMs : 0,
-    durationMs:
-      typeof data?.durationMs === "number"
-        ? data.durationMs
-        : typeof data?.duration === "number"
-          ? data.duration
-          : 0,
-    live: legacyLive,
-    thinkingActive: legacyLive && !!data?.thinkingActive,
-    thinkingSegmentMs: typeof data?.thinkingSegmentMs === "number" ? data.thinkingSegmentMs : 0,
-    running: legacyLive
-      ? runningCalls.map((call) => ({
-          name: String(call.name ?? "tool"),
-          label: String(call.label ?? ""),
-          folded: true,
-        }))
-      : [],
-    summary: typeof data?.summary === "string" ? data.summary : undefined,
+    calls: Array.isArray(d?.calls) ? d.calls : [], thoughts: Array.isArray(d?.thoughts) ? d.thoughts : [],
+    thinkingMs: num(d?.thinkingMs), durationMs: num(d?.durationMs, num(d?.duration)),
+    live: legacy, thinkingActive: legacy && Boolean(d?.thinkingActive), thinkingSegmentMs: num(d?.thinkingSegmentMs),
+    running: legacy ? running.map((c) => ({ name: String(c.name ?? "tool"), label: String(c.label ?? ""), folded: true })) : [],
+    summary: typeof d?.summary === "string" ? d.summary : undefined,
   };
 }
 
@@ -122,466 +62,235 @@ export class TurnFoldSession {
   private mode: FoldMode;
   private cwd: string;
   private turns: Turn[] = [];
-  private segmentById = new Map<string, Segment>();
-  private segmentByToolCall = new Map<string, Segment>();
   private turnById = new Map<string, Turn>();
-  private finalCache = new Map<string, SegmentView>();
-  private deps: SessionDeps;
+  private turnByTool = new Map<string, Turn>();
+  private finals = new Map<string, SegmentView>();
+  private indexed = 0;
+  private indexedTail: any;
 
-  constructor(deps: SessionDeps) {
-    this.deps = deps;
+  constructor(private deps: SessionDeps) {
     this.mode = deps.mode ?? "smart";
     this.cwd = deps.cwd?.() ?? "";
   }
 
-  /** Clear per-session state; mode and cwd survive. */
-  reset(): void {
-    this.turns = [];
-    this.segmentById.clear();
-    this.segmentByToolCall.clear();
-    this.turnById.clear();
-    this.finalCache.clear();
-  }
-
-  /** New turns use the new mode; a turn already running keeps its own mode. */
-  setMode(mode: FoldMode): void {
-    this.mode = mode;
-  }
-
-  setCwd(cwd: string): void {
-    this.cwd = cwd;
-  }
+  setMode(mode: FoldMode): void { this.mode = mode; }
 
   startUserMessage(): void {
     const last = this.currentTurn();
-    if (last) {
-      last.closed = true;
-      for (const segment of last.segments) this.place(segment);
-    }
+    if (last) last.closed = true;
     this.createTurn();
   }
 
-  startAssistantMessage(timestamp?: number): Segment {
-    const existing = this.findSegmentByTimestamp(timestamp);
-    if (existing) {
-      const turn = this.turnById.get(existing.turnId);
-      if (turn) turn.currentSegmentId = existing.id;
-      return existing;
-    }
-
+  startAssistantMessage(timestamp?: number): Turn {
+    const known = this.byTs(timestamp);
+    if (known) return known;
     const turn = this.currentTurn() ?? this.createTurn();
-    const previous = turn.segments.find((segment) => segment.id === turn.currentSegmentId);
-    if (previous && !previous.finalized) {
-      this.closeThinking(previous);
-      this.place(previous);
-      if (previous.running.size === 0 && previous.pending.size === 0) {
-        this.finalizeSegment(previous, this.deps.now());
-      }
-    }
-
-    const segment: Segment = {
-      id: this.deps.nextId(),
-      turnId: turn.id,
-      assistantTimestamp: timestamp,
-      startedAt: this.deps.now(),
-      calls: [],
-      running: new Map(),
-      pending: new Set(),
-      done: new Set(),
-      thoughts: [],
-      thoughtBlocks: new Map(),
-      thinkingMs: 0,
-      thinkingActive: false,
-      placed: false,
-      finalized: false,
-    };
-    turn.segments.push(segment);
-    turn.currentSegmentId = segment.id;
-    turn.hadActivity = true;
-    this.segmentById.set(segment.id, segment);
-    return segment;
+    this.closeThinking(turn);
+    return Object.assign(turn, {
+      msgTs: timestamp, msgStartedAt: this.deps.now(), msgThinkingMs: 0,
+      blockCount: 0, tail: 0, lastText: undefined, hadActivity: true, view: undefined,
+    });
   }
 
   updateAssistantMessage(timestamp: number | undefined, content: readonly any[] | undefined): void {
-    const segment = this.findSegmentByTimestamp(timestamp) ?? this.startAssistantMessage(timestamp);
-    if (segment.finalized) return;
-
-    const blocks = new Map<number, string[]>();
-    let lastIsThinking = false;
-
-    if (Array.isArray(content)) {
-      content.forEach((block, index) => {
-        if (!block || typeof block !== "object") return;
-        if (block.type === "thinking") {
-          const lines = thinkingLines(String(block.thinking ?? ""));
-          if (lines.length > 0) blocks.set(index, lines);
-        } else if (block.type === "toolCall" && block.id) {
-          this.segmentByToolCall.set(String(block.id), segment);
-          if (!segment.done.has(String(block.id)) && !segment.running.has(String(block.id))) {
-            segment.pending.add(String(block.id));
-          }
-        }
-      });
-      lastIsThinking = content[content.length - 1]?.type === "thinking";
-    }
-
-    if (blocks.size > 0) {
-      segment.thoughtBlocks = blocks;
-      segment.thoughts = [...blocks.values()].flat().slice(-THOUGHT_LINES);
-    }
-
-    if (lastIsThinking) {
-      segment.thinkingActive = true;
-      if (segment.thinkingStartedAt === undefined) segment.thinkingStartedAt = this.deps.now();
-    } else {
-      this.closeThinking(segment);
-    }
-
-    const turn = this.turnById.get(segment.turnId);
-    if (turn) turn.hadActivity = true;
-    // Live thinking belongs to the bottom status bar. Place the fold only on
-    // the first tool call so one assistant step yields one line above its tools.
-    if (!lastIsThinking && segment.running.size === 0 && segment.placed === false) {
-      const hasTool = Array.isArray(content) && content.some(
-        (block) => block && typeof block === "object" && block.type === "toolCall",
-      );
-      if (hasTool) this.place(segment);
-    }
+    const turn = (typeof timestamp === "number" ? this.byTs(timestamp) : this.currentTurn()) ?? this.startAssistantMessage(timestamp);
+    if (turn.finished) return;
+    if (Array.isArray(content) && this.syncContent(turn, content)) turn.view = undefined;
+    const isThinking = content?.at(-1)?.type === "thinking";
+    if (isThinking && turn.thinkingFrom === undefined) { turn.thinkingFrom = this.deps.now(); turn.view = undefined; }
+    else if (!isThinking) this.closeThinking(turn);
+    turn.hadActivity = true;
   }
 
   endAssistantMessage(timestamp: number | undefined, content?: readonly any[]): void {
     if (Array.isArray(content)) this.updateAssistantMessage(timestamp, content);
-    const segment = this.findSegmentByTimestamp(timestamp);
-    if (!segment || segment.finalized) return;
-    this.closeThinking(segment);
-    this.place(segment);
+    const turn = this.byTs(timestamp);
+    if (!turn || turn.finished) return;
+    this.closeThinking(turn);
+    this.maybeFinish(turn);
   }
 
-  toolStart(id: string, name: string, args: unknown, parentToolCallId?: string): void {
-    const segment =
-      this.segmentByToolCall.get(id) ??
-      (parentToolCallId ? this.segmentByToolCall.get(parentToolCallId) : undefined) ??
-      this.currentSegment() ??
-      this.startAssistantMessage(undefined);
-    if (segment.finalized) return;
-
-    this.closeThinking(segment);
-    segment.pending.delete(id);
-    segment.done.delete(id);
-    const turn = this.turnById.get(segment.turnId);
-    const label = shortLabel(name, callLabel(name, args), this.cwd);
-    segment.running.set(id, {
-      name,
-      label,
-      startedAt: this.deps.now(),
-      summarized: shouldSummarize(name, turn?.mode ?? this.mode),
+  toolStart(id: string, name: string, args: unknown, parentId?: string): void {
+    const turn = this.turnOf(id, parentId), now = this.deps.now();
+    if (turn.finished) return;
+    this.closeThinking(turn);
+    turn.pending.delete(id);
+    turn.done.delete(id);
+    turn.running.set(id, {
+      name, label: shortLabel(name, callLabel(name, args), this.cwd),
+      folded: shouldSummarize(name, turn.mode), startedAt: now,
     });
-    this.segmentByToolCall.set(id, segment);
-    if (turn) turn.hadActivity = true;
-    this.place(segment);
+    this.turnByTool.set(id, turn);
+    turn.hadActivity = true;
+    turn.view = undefined;
   }
 
-  toolEnd(
-    id: string,
-    name: string,
-    result: unknown,
-    isError: boolean,
-    durationMs?: number,
-    parentToolCallId?: string,
-  ): void {
-    const segment =
-      this.segmentByToolCall.get(id) ??
-      (parentToolCallId ? this.segmentByToolCall.get(parentToolCallId) : undefined) ??
-      this.currentSegment();
-    if (!segment || segment.finalized) return;
-
-    const running = segment.running.get(id);
-    segment.running.delete(id);
-    segment.pending.delete(id);
-    segment.done.add(id);
-
-    const ms =
-      typeof durationMs === "number"
-        ? durationMs
-        : running
-          ? Math.max(0, this.deps.now() - running.startedAt)
-          : undefined;
-
-    const turn = this.turnById.get(segment.turnId);
-    if (turn) turn.hadActivity = true;
-    const folded = running?.summarized ?? shouldSummarize(name, turn?.mode ?? this.mode);
-    segment.calls.push({
-      name: name || running?.name || "tool",
-      label: running?.label ?? "",
-      ms,
-      error: !!isError,
-      preview: isError ? "" : resultPreview(result),
-      folded,
+  toolEnd(id: string, name: string, result: unknown, isError: boolean, durationMs?: number, parentId?: string): void {
+    const turn = this.turnByTool.get(id) ?? (parentId ? this.turnByTool.get(parentId) : undefined) ?? this.currentTurn();
+    if (!turn || turn.finished) return;
+    const tool = turn.running.get(id);
+    turn.running.delete(id);
+    turn.pending.delete(id);
+    turn.done.add(id);
+    const ms = typeof durationMs === "number" ? durationMs : tool ? Math.max(0, this.deps.now() - tool.startedAt) : undefined;
+    turn.hadActivity = true;
+    turn.view = undefined;
+    turn.calls.push({
+      name: name || tool?.name || "tool", label: tool?.label ?? "", ms,
+      error: Boolean(isError), preview: isError ? "" : resultPreview(result),
+      folded: tool?.folded ?? shouldSummarize(name, turn.mode),
     });
-
-    this.place(segment);
-    if (turn?.closed) this.tryFinalizeTurn(turn);
+    this.maybeFinish(turn);
   }
 
   settle(aborted: boolean): void {
     const at = this.deps.now();
-    const turns = this.turns;
+    this.turns.forEach((turn, i) => this.finish(turn, at, aborted && i === this.turns.length - 1));
     this.turns = [];
-
-    turns.forEach((turn, index) => {
-      if (turn.settled) return;
-      turn.aborted = aborted && index === turns.length - 1;
-      for (const segment of turn.segments) this.place(segment);
-      for (const segment of turn.segments) this.finalizeSegment(segment, at);
-      turn.settled = true;
-      if (turn.mode !== "off" && turn.hadActivity && !turn.durationEmitted) {
-        turn.durationEmitted = true;
-        this.deps.appendEntry("turn-fold-duration", {
-          id: turn.id,
-          duration: Math.max(0, at - turn.startedAt),
-          finishedAt: at,
-          aborted: turn.aborted,
-        });
-      }
-    });
-
-    this.segmentById.clear();
-    this.segmentByToolCall.clear();
     this.turnById.clear();
+    this.turnByTool.clear();
+  }
+  resolve(id: string): SegmentView | undefined {
+    const turn = this.turnById.get(id);
+    if (turn && !turn.finished) return this.view(turn, this.deps.now(), true);
+    const cached = this.finals.get(id);
+    if (cached) return cached;
+    let entries: any[];
+    try { entries = this.deps.getEntries() ?? []; } catch { return undefined; }
+    if (entries.length < this.indexed || (this.indexed > 0 && entries[this.indexed - 1] !== this.indexedTail)) this.indexed = 0;
+    while (this.indexed < entries.length) {
+      const e = entries[this.indexed++];
+      if (e?.type === "custom" && e.customType === "turn-fold-final" && e.data?.id !== undefined) {
+        this.finals.set(String(e.data.id), normalizeFinal(e.data));
+      }
+    }
+    this.indexedTail = entries.at(-1);
+    return this.finals.get(id);
   }
 
-  /** Resolve a summary entry id, live or from the persisted transcript. */
-  resolve(id: string): SegmentView | undefined {
-    const segment = this.segmentById.get(id);
-    if (segment) return this.view(segment, !segment.finalized);
-
-    const cached = this.finalCache.get(id);
-    if (cached) return cached;
-
-    let entries: any[] = [];
-    try {
-      entries = this.deps.getEntries() ?? [];
-    } catch {
-      entries = [];
+  /** Newest running tool in any open turn, else the current turn's thinking clock. */
+  status(): StatusInfo | undefined {
+    const now = this.deps.now();
+    let latest: LiveTool | undefined;
+    for (const turn of this.turns) {
+      if (turn.finished) continue;
+      for (const tool of turn.running.values()) if (!latest || tool.startedAt >= latest.startedAt) latest = tool;
     }
-    for (let i = entries.length - 1; i >= 0; i--) {
-      const entry = entries[i];
-      if (entry?.type !== "custom" || entry.customType !== "turn-fold-final") continue;
-      if (entry.data?.id !== id) continue;
-      const view = normalizeFinal(entry.data);
-      this.finalCache.set(id, view);
-      return view;
+    if (latest) return { kind: "tool", name: latest.name, label: latest.label, elapsedMs: Math.max(0, now - latest.startedAt), toolMs: Math.max(0, now - latest.startedAt) };
+    for (let i = this.turns.length - 1; i >= 0; i--) {
+      const turn = this.turns[i];
+      if (turn.finished || turn.thinkingFrom === undefined) continue;
+      const thinkingMs = turn.msgThinkingMs + activeMs(now, turn.thinkingFrom);
+      return { kind: "thinking", label: thinkingPhase(thinkingMs), elapsedMs: Math.max(0, now - turn.msgStartedAt), thinkingMs };
     }
     return undefined;
   }
 
-  /** Latest running tool in any turn, else the current segment's thinking clock. */
-  status(): StatusInfo | undefined {
-    const now = this.deps.now();
-    let latest: RunningTool | undefined;
-    for (const turn of this.turns) {
-      for (const segment of turn.segments) {
-        for (const tool of segment.running.values()) {
-          if (!latest || tool.startedAt >= latest.startedAt) latest = tool;
-        }
-      }
-    }
-    if (latest) {
-      return {
-        kind: "tool",
-        name: latest.name,
-        label: shortLabel(latest.name, latest.label, this.cwd),
-        elapsedMs: Math.max(0, now - latest.startedAt),
-        toolMs: Math.max(0, now - latest.startedAt),
-      };
-    }
+  private turnOf(id: string, parentId?: string): Turn {
+    return this.turnByTool.get(id) ?? (parentId ? this.turnByTool.get(parentId) : undefined)
+      ?? this.currentTurn() ?? this.startAssistantMessage(undefined);
+  }
 
-    const turn = this.currentTurn() ?? this.turns[this.turns.length - 1];
-    const segment =
-      turn?.segments.find((candidate) => candidate.id === turn.currentSegmentId) ??
-      turn?.segments[turn.segments.length - 1];
-    if (!segment || segment.finalized || !segment.thinkingActive) return undefined;
+  private byTs(ts?: number): Turn | undefined { return typeof ts === "number" ? this.turns.find((t) => t.msgTs === ts) : undefined; }
+  private currentTurn(): Turn | undefined {
+    for (let i = this.turns.length - 1; i >= 0; i--) if (!this.turns[i].finished) return this.turns[i];
+    return undefined;
+  }
+  private maybeFinish(turn: Turn): void {
+    if (turn.closed && !turn.running.size && !turn.pending.size && turn.thinkingFrom === undefined) this.finish(turn, this.deps.now(), false);
+  }
 
-    const thinkingMs =
-      segment.thinkingMs +
-      (segment.thinkingStartedAt === undefined ? 0 : Math.max(0, now - segment.thinkingStartedAt));
-    return {
-      kind: "thinking",
-      label: thinkingPhase(thinkingMs),
-      elapsedMs: Math.max(0, now - segment.startedAt),
-      thinkingMs,
-    };
+  private syncContent(turn: Turn, content: readonly any[]): boolean {
+    const last = content.at(-1);
+    const thought = (b: any) => b?.type === "thinking" && String(b.thinking ?? "") !== turn.lastText;
+    if (content.length === turn.blockCount) {
+      if (!thought(last) && !(last?.type === "toolCall" && last.id && !this.turnByTool.has(String(last.id)))) return false;
+      this.learn(turn, last, true);
+      return true;
+    }
+    if (content.length < turn.blockCount) { turn.blockCount = 0; turn.thoughts = []; }
+    else if (turn.blockCount > 0 && thought(content[turn.blockCount - 1])) this.learn(turn, content[turn.blockCount - 1], true);
+    turn.tail = 0;
+    turn.lastText = undefined;
+    for (let i = turn.blockCount; i < content.length; i++) this.learn(turn, content[i], i === content.length - 1);
+    turn.blockCount = content.length;
+    return true;  }
+
+  private learn(turn: Turn, block: any, isLast: boolean): void {
+    if (!block || typeof block !== "object") return;
+    if (block.type === "toolCall" && block.id) {
+      const id = String(block.id);
+      this.turnByTool.set(id, turn);
+      if (!turn.done.has(id) && !turn.running.has(id)) turn.pending.add(id);
+      return;
+    }
+    if (block.type !== "thinking") return;
+    const text = String(block.thinking ?? ""), lines = thinkingLines(text);
+    if (isLast) {
+      turn.lastText = text;
+      if (turn.tail > 0) turn.thoughts.splice(turn.thoughts.length - turn.tail);
+      turn.tail = lines.length;
+    }
+    turn.thoughts.push(...lines);
+    if (!isLast) turn.tail = 0;
+    if (turn.thoughts.length > MAX_THOUGHTS) turn.thoughts.splice(0, turn.thoughts.length - MAX_THOUGHTS);
   }
 
   private createTurn(): Turn {
+    const now = this.deps.now();
     const turn: Turn = {
-      id: this.deps.nextId(),
-      startedAt: this.deps.now(),
-      segments: [],
-      closed: false,
-      settled: false,
-      durationEmitted: false,
-      hadActivity: false,
-      aborted: false,
-      mode: this.mode,
+      id: this.deps.nextId(), startedAt: now, mode: this.mode, calls: [], running: new Map(), pending: new Set(), done: new Set(),
+      thoughts: [], thinkingMs: 0, msgStartedAt: now, msgThinkingMs: 0, blockCount: 0, tail: 0,
+      closed: false, finished: false, hadActivity: false,
     };
     this.turns.push(turn);
     this.turnById.set(turn.id, turn);
     return turn;
   }
 
-  private currentTurn(): Turn | undefined {
-    for (let i = this.turns.length - 1; i >= 0; i--) {
-      if (!this.turns[i].settled) return this.turns[i];
+  private closeThinking(turn: Turn, at?: number): void {
+    if (turn.thinkingFrom === undefined) return;
+    const dt = activeMs(at ?? this.deps.now(), turn.thinkingFrom);
+    turn.thinkingMs += dt;
+    turn.msgThinkingMs += dt;
+    turn.thinkingFrom = undefined;
+    turn.view = undefined;  }
+
+  private finish(turn: Turn, endedAt: number, aborted: boolean): void {
+    if (turn.finished) return;
+    this.closeThinking(turn, endedAt);
+    for (const tool of turn.running.values()) {
+      turn.calls.push({ name: tool.name, label: tool.label, ms: Math.max(0, endedAt - tool.startedAt), error: false, preview: "interrupted", folded: tool.folded });
     }
-    return undefined;
-  }
-
-  private currentSegment(): Segment | undefined {
-    const turn = this.currentTurn() ?? this.turns[this.turns.length - 1];
-    if (!turn) return undefined;
-    return (
-      turn.segments.find((segment) => segment.id === turn.currentSegmentId) ??
-      turn.segments[turn.segments.length - 1]
-    );
-  }
-
-  private findSegmentByTimestamp(timestamp: number | undefined): Segment | undefined {
-    if (typeof timestamp !== "number") return undefined;
-    for (let i = this.turns.length - 1; i >= 0; i--) {
-      const segments = this.turns[i].segments;
-      for (let j = segments.length - 1; j >= 0; j--) {
-        if (segments[j].assistantTimestamp === timestamp) return segments[j];
-      }
+    turn.running.clear();
+    turn.pending.clear();
+    turn.finished = true;
+    if (turn.mode === "off") return;
+    if (turn.thoughts.length > 0 || turn.thinkingMs > 0 || turn.calls.some((c) => c.folded !== false)) {
+      const view = this.view(turn, endedAt, false);
+      this.finals.set(turn.id, view);
+      this.deps.appendEntry("turn-fold-final", { v: 3, id: turn.id, turnId: turn.id, ...pick(view) });
     }
-    return undefined;
-  }
-
-  private place(segment: Segment): void {
-    if (segment.placed || segment.finalized) return;
-    const turn = this.turnById.get(segment.turnId);
-    if (!turn) return;
-    if (!this.hasContent(segment, turn.mode)) return;
-    segment.placed = true;
-    this.deps.appendEntry("turn-fold-summary", { id: segment.id });
-  }
-
-  private finalizeSegment(segment: Segment, endedAt: number): void {
-    if (segment.finalized) return;
-    this.closeThinking(segment, endedAt);
-
-    for (const [id, tool] of segment.running) {
-      segment.calls.push({
-        name: tool.name,
-        label: tool.label,
-        ms: Math.max(0, endedAt - tool.startedAt),
-        error: false,
-        preview: "interrupted",
-        folded: tool.summarized,
-      });
-      segment.done.add(id);
-    }
-    segment.running.clear();
-    segment.pending.clear();
-    segment.endedAt = endedAt;
-    segment.finalized = true;
-
-    const turn = this.turnById.get(segment.turnId);
-    if (!turn) return;
-    if (!this.hasContent(segment, turn.mode)) return;
-
-    const data: SegmentData = {
-      v: 3,
-      id: segment.id,
-      turnId: segment.turnId,
-      calls: segment.calls,
-      thoughts: segment.thoughts,
-      thinkingMs: segment.thinkingMs,
-      durationMs: Math.max(0, endedAt - segment.startedAt),
-      ...(segment.summary ? { summary: segment.summary } : {}),
-    };
-    this.finalCache.set(segment.id, normalizeFinal(data));
-    this.deps.appendEntry("turn-fold-final", data);
-  }
-
-  private tryFinalizeTurn(turn: Turn): void {
-    if (turn.settled) return;
-    const busy = turn.segments.some(
-      (segment) => segment.running.size > 0 || segment.pending.size > 0 || segment.thinkingActive,
-    );
-    if (busy) return;
-
-    const at = this.deps.now();
-    turn.settled = true;
-    for (const segment of turn.segments) this.place(segment);
-    for (const segment of turn.segments) this.finalizeSegment(segment, at);
-    if (turn.mode !== "off" && turn.hadActivity && !turn.durationEmitted) {
-      turn.durationEmitted = true;
+    if (turn.hadActivity) {
       this.deps.appendEntry("turn-fold-duration", {
-        id: turn.id,
-        duration: Math.max(0, at - turn.startedAt),
-        finishedAt: at,
-        aborted: turn.aborted,
+        id: turn.id, duration: Math.max(0, endedAt - turn.startedAt), finishedAt: endedAt, aborted, stats: turnStats(turn.calls),
       });
     }
   }
 
-  private pruneSettled(): void {
-    const keep: Turn[] = [];
-    for (const turn of this.turns) {
-      if (!turn.settled) {
-        keep.push(turn);
-        continue;
-      }
-      for (const segment of turn.segments) this.segmentById.delete(segment.id);
-      this.turnById.delete(turn.id);
-    }
-    this.turns = keep;
-  }
-
-  private closeThinking(segment: Segment, at?: number): void {
-    if (segment.thinkingStartedAt !== undefined) {
-      segment.thinkingMs += Math.max(0, (at ?? this.deps.now()) - segment.thinkingStartedAt);
-      segment.thinkingStartedAt = undefined;
-    }
-    segment.thinkingActive = false;
-  }
-
-  private hasContent(segment: Segment, mode: FoldMode): boolean {
-    if (mode === "off") return false;
-    const hasCalls =
-      mode === "compact"
-        ? segment.calls.length > 0 || segment.running.size > 0
-        : segment.calls.some((call) => call.folded !== false) ||
-          [...segment.running.values()].some((tool) => tool.summarized);
-    return hasCalls || segment.thoughts.length > 0 || segment.thinkingMs > 0 || segment.thinkingActive;
-  }
-
-  private view(segment: Segment, live: boolean): SegmentView {
-    const now = this.deps.now();
-    const activeThinkingMs =
-      live && segment.thinkingStartedAt !== undefined
-        ? Math.max(0, now - segment.thinkingStartedAt)
-        : 0;
-    const hasFoldedRunning = [...segment.running.values()].some((tool) => tool.summarized);
-    const foldLive = live && (segment.thinkingActive || hasFoldedRunning);
-
-    return {
-      calls: segment.calls,
-      thoughts: segment.thoughts,
-      thinkingMs: segment.thinkingMs + activeThinkingMs,
-      durationMs: Math.max(0, (live ? now : (segment.endedAt ?? now)) - segment.startedAt),
-      live: foldLive,
-      thinkingActive: foldLive && segment.thinkingActive,
-      thinkingSegmentMs: activeThinkingMs,
-      running: foldLive
-        ? [...segment.running.values()].map((tool) => ({
-            name: tool.name,
-            label: shortLabel(tool.name, tool.label, this.cwd),
-            folded: tool.summarized,
-          }))
-        : [],
-      ...(segment.summary ? { summary: segment.summary } : {}),
+  /**
+   * Live views are recomputed in place so entry components can memoise on the
+   * view identity; a finished turn hands out a frozen copy.
+   */
+  private view(turn: Turn, at: number, live: boolean): SegmentView {
+    const active = live ? activeMs(at, turn.thinkingFrom) : 0, running = live ? [...turn.running.values()] : [];
+    const fold = live && (turn.thinkingFrom !== undefined || running.some((t) => t.folded));
+    const next: SegmentView = {
+      calls: live ? turn.calls : [...turn.calls], thoughts: live ? turn.thoughts : [...turn.thoughts],
+      thinkingMs: turn.thinkingMs + active, durationMs: Math.max(0, at - turn.startedAt),
+      live: fold, thinkingActive: fold && turn.thinkingFrom !== undefined, thinkingSegmentMs: active,
+      running: fold ? running.map(({ name, label, folded }) => ({ name, label, folded })) : [],
     };
+    return live ? Object.assign((turn.view ??= next), next) : next;
   }
 }

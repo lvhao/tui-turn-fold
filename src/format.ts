@@ -1,352 +1,302 @@
 /**
- * Pure formatting for turn folds and compact tool rows.
- *
- * `Style` is the narrow slice of Pi's Theme we use, so these functions run in
- * unit tests with a plain stub and never import the TUI.
+ * Tool catalog and pure memoized formatters for tui-turn-fold.
  */
-import {
-  cleanLine,
-  displayName,
-  kindOf,
-  mcpLabel,
-  resultText,
-  shortLabel,
-  type Call,
-  type Kind,
-} from "./tools.ts";
+export type FoldMode = "smart" | "compact" | "off";
+export type Kind = "edit" | "search" | "read" | "list" | "mcp" | "agent" | "other" | "bash";
+export type RunningTool = { name: string; label: string; folded?: boolean };
+export type Call = RunningTool & { ms?: number; error?: boolean; preview?: string };
+export type TurnStats = { updated: number; commands: number; read: number; searches: number; listed: number; failed: number };
+export type SegmentView = {
+  calls: Call[]; thoughts: string[]; thinkingMs: number; durationMs: number;
+  live: boolean; thinkingActive: boolean; thinkingSegmentMs: number; running: RunningTool[]; summary?: string;
+};
+export interface Style { fg(color: string, text: string): string; bold(text: string): string; italic(text: string): string }
+export type SummaryOptions = { live: boolean; expanded: boolean; style: Style; hint?: string };
+export type ToolResultView = {
+  name: string; result: any; args: any; isError: boolean; isPartial: boolean;
+  expanded: boolean; durationMs?: number; style: Style; cwd: string;
+};
 
-export interface Style {
-  fg(color: string, text: string): string;
-  bold(text: string): string;
-  italic(text: string): string;
-}
-
-/** Claude Code's assistant bullet: ⏺ on macOS, ● elsewhere. */
 export const BULLET = process.platform === "darwin" ? "⏺" : "●";
 
-export type SegmentView = {
-  calls: Call[];
-  thoughts: string[];
-  thinkingMs: number;
-  durationMs: number;
-  live: boolean;
-  thinkingActive: boolean;
-  thinkingSegmentMs: number;
-  running: { name: string; label: string; folded?: boolean }[];
-  /** Legacy v1/v2 entries stored a finished one-line summary. */
-  summary?: string;
+const PATH_KEYS = ["path", "file_path"];
+const AGENT_KEYS = ["description", "task", "agent"];
+const MCP_KEYS = ["query", "prompt", "url", "path", "id"];
+// [kind, displayName, labelArgKeys, maxLabelChars?]
+const TOOLS: Record<string, [Kind, string, string[], number?]> = {
+  read: ["read", "Read", PATH_KEYS], ls: ["list", "LS", ["path"]],
+  grep: ["search", "Grep", ["pattern"], 120], find: ["search", "Find", ["pattern"], 120],
+  edit: ["edit", "Update", PATH_KEYS], write: ["edit", "Write", PATH_KEYS], apply_patch: ["edit", "Patch", PATH_KEYS],
+  bash: ["bash", "Bash", ["command"], 200], subagent: ["agent", "Agent", AGENT_KEYS], task: ["agent", "Agent", AGENT_KEYS],
+  web_search: ["other", "WebSearch", ["query"], 120], fetch_content: ["other", "WebFetch", ["url"], 200],
 };
-
-export function formatDuration(ms: number): string {
-  if (ms < 1000) return `${Math.max(1, Math.round(ms))}ms`;
-  const seconds = Math.round(ms / 1000);
-  if (seconds < 60) return `${seconds}s`;
-  const minutes = Math.floor(seconds / 60);
-  if (minutes < 60) {
-    const rest = seconds % 60;
-    return rest ? `${minutes}m ${rest}s` : `${minutes}m`;
-  }
-  const hours = Math.floor(minutes / 60);
-  const rest = minutes % 60;
-  return rest ? `${hours}h ${rest}m` : `${hours}h`;
-}
-
-/** Claude Code's long-thinking phases, used by both the line and the status bar. */
-export function thinkingPhase(ms: number): string {
-  if (ms < 10_000) return "Thinking";
-  if (ms < 20_000) return "Still thinking";
-  if (ms < 30_000) return "Thinking more";
-  if (ms < 45_000) return "Almost done thinking";
-  return "Deep in thought";
-}
-
-/** Claude Code's thinking label: a duration, or an amber phase after 10s. */
-export function formatThinking(view: SegmentView, live: boolean, style: Style): string | undefined {
-  const thinkingMs = view.thinkingMs;
-  if (!view.thinkingActive && thinkingMs <= 0 && view.thoughts.length === 0) return undefined;
-
-  if (!live) {
-    return style.fg("dim", `Thought for ${style.bold(formatDuration(Math.max(1000, thinkingMs)))}`);
-  }
-
-  if (!view.thinkingActive) {
-    if (thinkingMs > 0 || view.thoughts.length > 0) {
-      return style.fg("dim", `Thought for ${style.bold(formatDuration(Math.max(1000, thinkingMs)))}`);
-    }
-    return undefined;
-  }
-
-  const segment = view.thinkingSegmentMs ?? 0;
-  if (segment < 10_000) {
-    return style.fg("dim", `Thinking for ${style.bold(formatDuration(Math.max(1000, segment)))}`);
-  }
-  return style.fg("warning", thinkingPhase(segment).toLowerCase());
-}
-
-/** Claude Code's fixed category order, with live/past-tense verbs. */
-export function summaryParts(view: SegmentView, live: boolean, style: Style): string[] {
-  const parts: string[] = [];
-  const noun = (n: number, one: string, many = `${one}s`) =>
-    `${style.bold(String(n))} ${n === 1 ? one : many}`;
-
-  const counts = new Map<Kind, number>();
-  const mcp = new Map<string, number>();
-  const calls = [
-    ...view.calls.filter((call) => call.folded !== false),
-    ...(live ? view.running.filter((call) => call.folded !== false) : []),
-  ];
-  for (const call of calls) {
-    const kind = kindOf(call.name);
-    counts.set(kind, (counts.get(kind) ?? 0) + 1);
-    if (kind === "mcp") {
-      const label = mcpLabel(call.name);
-      mcp.set(label, (mcp.get(label) ?? 0) + 1);
-    }
-  }
-
-  const add = (kind: Kind, done: string, doing: string, one: string, many?: string) => {
-    const n = counts.get(kind) ?? 0;
-    if (n > 0) parts.push(`${live ? doing : done} ${noun(n, one, many)}`);
-  };
-
-  add("edit", "edited", "editing", "file");
-  add("search", "searched for", "searching for", "pattern");
-  add("read", "read", "reading", "file");
-  add("list", "listed", "listing", "directory", "directories");
-
-  if (mcp.size > 0) {
-    const labels = [...mcp.keys()].slice(0, 3).join(", ");
-    const total = [...mcp.values()].reduce((sum, n) => sum + n, 0);
-    const times = total > 1 ? ` ${noun(total, "time")}` : "";
-    parts.push(`${live ? "calling" : "called"} ${style.bold(labels)}${times}`);
-  }
-
-  const runningAgents = live
-    ? view.running.filter((call) => call.folded !== false && kindOf(call.name) === "agent")
-    : [];
-  if (runningAgents.length === 1 && runningAgents[0].label) {
-    const completedAgents = view.calls.filter(
-      (call) => call.folded !== false && kindOf(call.name) === "agent",
-    ).length;
-    if (completedAgents > 0) parts.push(`ran ${noun(completedAgents, "agent")}`);
-    parts.push(`running agent · ${runningAgents[0].label}`);
-  } else {
-    add("agent", "ran", "running", "agent");
-  }
-  add("other", "called", "calling", "tool");
-  add("bash", "ran", "running", "shell command");
-
-  return parts;
-}
-
-export type SummaryOptions = {
-  live: boolean;
-  expanded: boolean;
-  style: Style;
-  /** e.g. "ctrl+o to expand"; omitted while expanded. */
-  hint?: string;
+// [statusVerb, liveFoldVerb, pastFoldVerb, ledgerStatKey?]
+const KIND_META: Record<Kind, [string, string, string, (keyof TurnStats)?]> = {
+  edit: ["Updating", "editing", "edited", "updated"], search: ["Searching for", "searching for", "searched for", "searches"],
+  read: ["Reading", "reading", "read", "read"], list: ["Listing", "listing", "listed", "listed"],
+  bash: ["Running", "running", "ran", "commands"], agent: ["Running agent", "running", "ran"],
+  mcp: ["Calling", "", ""], other: ["Calling", "calling", "called"],
 };
+const CAT_ORDER: [Kind, string, string?][] = [["edit", "file"], ["search", "pattern"], ["read", "file"], ["list", "directory", "directories"]];
+const STAT_SPECS: [keyof TurnStats, (n: number) => string, string][] = [
+  ["updated", (n) => `${qty(n, "file")} updated`, "dim"], ["commands", (n) => qty(n, "command"), "dim"],
+  ["failed", (n) => `${n} failed`, "error"], ["read", (n) => `${qty(n, "file")} read`, "dim"],
+  ["searches", (n) => qty(n, "search", "searches"), "dim"],
+];
+const ANSI = new RegExp("\\x1b\\[[0-9;?]*[ -/]*[@-~]", "g");
+const PAD = "     ";
+const qty = (n: number, one: string, many = `${one}s`, fmt: (s: string) => string = (s) => s): string =>
+  `${fmt(String(n))} ${n === 1 ? one : many}`;
 
-/** The first line of a fold, e.g. `⏺ Thought for 4s, read 2 files`. */
-export function formatSummaryLine(view: SegmentView, options: SummaryOptions): string | undefined {
-  if (view.summary) return view.summary;
-  const { style } = options;
-  const leading = formatThinking(view, options.live, style);
-  const parts = summaryParts(view, options.live, style);
-  if (!leading && parts.length === 0) return undefined;
-
-  const dimmed = parts.map((part) => style.fg("dim", part));
-  let body = leading ? [leading, ...dimmed].join(", ") : dimmed.join(", ");
-  if (options.live) body += "…";
-
-  const failed = view.calls.filter((call) => call.error && call.folded !== false).length;
-  const failure = failed > 0 ? style.fg("error", `, ${failed} failed`) : "";
-  const hint = options.expanded || !options.hint ? "" : ` (${options.hint})`;
-  const marker = parts.length === 0 ? style.fg("dim", "∴") : style.fg("success", BULLET);
-
-  return `${marker} ${body}${failure}${style.fg("dim", hint)}`;
-}
-
-/** Expanded fold: thinking previews, then one call + result preview per tool. */
-export function formatExpandedLines(view: SegmentView, style: Style): string[] {
-  const lines: string[] = [];
-
-  for (const thought of view.thoughts) {
-    lines.push(`  ${style.fg("dim", style.italic(thought))}`);
-  }
-
-  for (const call of view.calls.filter((item) => item.folded !== false)) {
-    const label = call.label ? style.fg("muted", `(${call.label})`) : "";
-    lines.push(`  ${style.fg("success", BULLET)} ${style.bold(displayName(call.name))}${label}`);
-    const ms = typeof call.ms === "number" ? ` in ${formatDuration(call.ms)}` : "";
-    const text = call.error ? `failed${ms}` : `${call.preview || "done"}${ms}`;
-    lines.push(
-      `    ${style.fg("dim", "⎿  ")}${call.error ? style.fg("error", text) : style.fg("dim", text)}`,
-    );
-  }
-
-  for (const call of view.running.filter((item) => item.folded !== false)) {
-    const label = call.label ? style.fg("muted", `(${call.label})`) : "";
-    lines.push(`  ${style.fg("success", BULLET)} ${style.bold(displayName(call.name))}${label}`);
-    lines.push(`    ${style.fg("dim", "⎿  ")}${style.fg("dim", "running…")}`);
-  }
-
-  return lines;
-}
-
-/** `⏺ Update(src/auth.ts)` */
-export function formatToolCall(name: string, label: string, cwd: string, style: Style): string {
-  const short = shortLabel(name, label, cwd);
-  const suffix = short ? style.fg("muted", `(${short})`) : "";
-  return `${style.fg("success", BULLET)} ${style.bold(displayName(name))}${suffix}`;
-}
-
-export type ToolResultView = {
-  name: string;
-  result: any;
-  args: any;
-  isError: boolean;
-  isPartial: boolean;
-  expanded: boolean;
-  durationMs?: number;
-  style: Style;
-  cwd: string;
+export const kindOf = (name: string): Kind => TOOLS[name]?.[0] ?? (name.startsWith("mcp__") ? "mcp" : "other");
+export const isReadOnlyTool = (name: string): boolean => { const k = kindOf(name); return k === "read" || k === "search" || k === "list"; };
+export const isKnownTool = (name: string): boolean => name in TOOLS || name.startsWith("mcp__");
+export const shouldSummarize = (name: string, mode: FoldMode): boolean => mode === "compact" || (mode === "smart" && isReadOnlyTool(name));
+export const presentVerb = (name: string): string => (name === "write" ? "Writing" : KIND_META[kindOf(name)][0]);
+export const cleanLine = (text: string): string => text.replace(ANSI, "").replace(/[\r\n\t]+/g, " ").trim();
+export const shortPath = (path: string, cwd: string): string => (path && cwd && path.startsWith(`${cwd}/`) ? path.slice(cwd.length + 1) : path);
+export const shortLabel = (name: string, label: string, cwd: string): string => {
+  const k = kindOf(name);
+  return k === "read" || k === "edit" || k === "list" ? shortPath(label, cwd) : label;
 };
+export const mcpLabel = (name: string): string => {
+  const p = name.split("__").filter(Boolean);
+  return p.length >= 3 ? `${p[1]} · ${p.slice(2).join(" · ")}` : name;
+};
+export const displayName = (name: string): string =>
+  name.startsWith("mcp__")
+    ? mcpLabel(name)
+    : TOOLS[name]?.[1] ?? name.replace(/_([a-z])/g, (_, c: string) => ` ${c.toUpperCase()}`).replace(/^./, (c) => c.toUpperCase());
 
-const CONTINUATION = "     ";
-
-function colorDiffLine(line: string, style: Style): string {
-  if (line.startsWith("+")) return style.fg("success", line);
-  if (line.startsWith("-")) return style.fg("error", line);
-  if (line.startsWith("@@")) return style.fg("accent", line);
-  return style.fg("dim", line);
+export function callLabel(name: string, args: any): string {
+  if (!args || typeof args !== "object") return "";
+  const spec = TOOLS[name], keys = spec?.[2] ?? (name.startsWith("mcp__") ? MCP_KEYS : undefined);
+  const key = keys?.find((k) => args[k] != null);
+  if (key !== undefined) {
+    const label = cleanLine(String(args[key])), max = spec ? spec[3] : 120;
+    return max ? label.slice(0, max) : label;
+  }
+  return spec ? "" : cleanLine(JSON.stringify(args)).slice(0, 200);
 }
 
-function previewLines(text: string, limit: number): string[] {
-  return text
-    .split("\n")
-    .map((line) => cleanLine(line))
-    .filter(Boolean)
-    .slice(0, limit);
+export function resultText(result: any): string {
+  const raw = typeof result === "string" ? result : (result?.content ?? result?.output ?? result?.stdout ?? "");
+  if (typeof raw === "string") return raw;
+  if (Array.isArray(raw)) return raw.map((b: any) => (typeof b === "string" ? b : (b?.text ?? b?.content ?? ""))).filter(Boolean).join("\n");
+  return raw && typeof raw === "object" ? String(raw.text ?? raw.content ?? "") : "";
 }
 
-/** Compact result row under a tool call, e.g. `⎿ Updated src/auth.ts (+5 -2)`. */
-export function formatToolResult(view: ToolResultView): string[] {
-  const { style } = view;
-  const prefix = `  ${style.fg("dim", "⎿  ")}`;
-
-  if (view.isPartial) return [`${prefix}${style.fg("dim", "running…")}`];
-
-  if (view.isError) {
-    const text = previewLines(resultText(view.result), 1)[0] ?? "failed";
-    return [`${prefix}${style.fg("error", text)}`];
-  }
-
-  const details = view.result?.details;
-
-  if (view.name === "edit" && details?.diff) {
-    const diffLines = String(details.diff).split("\n");
-    const added = diffLines.filter(
-      (line) => line.startsWith("+") && !line.startsWith("+++"),
-    ).length;
-    const removed = diffLines.filter(
-      (line) => line.startsWith("-") && !line.startsWith("---"),
-    ).length;
-    const path = shortLabel("edit", String(view.args?.path ?? view.args?.file_path ?? ""), view.cwd);
-    const summary = `Updated ${path || "file"} (+${added} -${removed})`;
-    if (!view.expanded) return [`${prefix}${style.fg("dim", summary)}`];
-
-    const shown = diffLines.slice(0, 40);
-    const out = [
-      `${prefix}${style.fg("dim", summary)}`,
-      ...shown.map((line) => `${CONTINUATION}${colorDiffLine(line, style)}`),
-    ];
-    if (diffLines.length > shown.length) {
-      out.push(`${CONTINUATION}${style.fg("dim", `… ${diffLines.length - shown.length} more lines`)}`);
-    }
-    return out;
-  }
-
-  if (view.name === "write") {
-    const content = String(view.args?.content ?? "");
-    const count = content ? content.split("\n").length : 0;
-    const path = shortLabel("write", String(view.args?.path ?? view.args?.file_path ?? ""), view.cwd);
-    const summary = `Wrote ${count} line${count === 1 ? "" : "s"} to ${path || "file"}`;
-    if (!view.expanded) return [`${prefix}${style.fg("dim", summary)}`];
-
-    const shown = content.split("\n").slice(0, 20);
-    const out = [
-      `${prefix}${style.fg("dim", summary)}`,
-      ...shown.map((line) => `${CONTINUATION}${style.fg("dim", cleanLine(line))}`),
-    ];
-    if (content.split("\n").length > shown.length) {
-      out.push(`${CONTINUATION}${style.fg("dim", "…")}`);
-    }
-    return out;
-  }
-
-  if (view.name === "read") {
-    const text = resultText(view.result);
-    const image = Array.isArray(view.result?.content)
-      ? view.result.content.some((block: any) => block?.type === "image")
-      : false;
-    const count = text ? text.split("\n").filter((line) => line.trim()).length : 0;
-    const summary = image
-      ? "Read image"
-      : count > 0
-        ? `Read ${count} line${count === 1 ? "" : "s"}`
-        : "Read";
-    if (!view.expanded) return [`${prefix}${style.fg("dim", summary)}`];
-
-    const shown = previewLines(text, 15);
-    return [
-      `${prefix}${style.fg("dim", summary)}`,
-      ...shown.map((line) => `${CONTINUATION}${style.fg("dim", line)}`),
-    ];
-  }
-
-  if (view.name === "ls") {
-    const count = resultText(view.result)
-      .split("\n")
-      .filter((line) => line.trim()).length;
-    const summary = `Listed ${count} entr${count === 1 ? "y" : "ies"}`;
-    if (!view.expanded) return [`${prefix}${style.fg("dim", summary)}`];
-    const shown = previewLines(resultText(view.result), 15);
-    return [
-      `${prefix}${style.fg("dim", summary)}`,
-      ...shown.map((line) => `${CONTINUATION}${style.fg("dim", line)}`),
-    ];
-  }
-
-  const duration =
-    typeof view.durationMs === "number" && view.durationMs > 0
-      ? ` (${formatDuration(view.durationMs)})`
-      : "";
-
-  const lines = previewLines(resultText(view.result), view.expanded ? 15 : 1);
-  if (lines.length === 0) return [`${prefix}${style.fg("dim", `done${duration}`)}`];
-
-  const out = lines.map((line, i) => {
-    const clipped = line.length > 300 ? `${line.slice(0, 299)}…` : line;
-    return i === 0
-      ? `${prefix}${style.fg("dim", clipped)}`
-      : `${CONTINUATION}${style.fg("dim", clipped)}`;
-  });
-
-  if (!view.expanded) {
-    const total = resultText(view.result)
-      .split("\n")
-      .filter((line) => line.trim()).length;
-    if (total > 1) out[0] += style.fg("dim", ` (+${total - 1} more lines)`);
-    if (duration) out[0] += style.fg("dim", duration);
+function linesOf(text: string, limit = Infinity): string[] {
+  const out: string[] = [];
+  for (let pos = 0; pos <= text.length && out.length < limit; ) {
+    const nl = text.indexOf("\n", pos);
+    const line = cleanLine(text.slice(pos, nl === -1 ? text.length : nl));
+    if (line) out.push(line);
+    if (nl === -1) break;
+    pos = nl + 1;
   }
   return out;
 }
 
-/** `✻ Worked for 18s` / `✻ Interrupted after 3s` */
-export function formatDurationLine(durationMs: number, aborted: boolean, style: Style): string {
-  const text = aborted
-    ? `Interrupted after ${formatDuration(durationMs)}`
-    : `Worked for ${formatDuration(durationMs)}`;
-  return `${style.fg("accent", "✻")} ${style.fg("dim", text)}`;
+function countLines(text: string): number {
+  const s = text.includes("\x1b") ? text.replace(ANSI, "") : text;
+  let n = 0, has = false;
+  for (let i = 0; i < s.length; i++) {
+    const c = s.charCodeAt(i);
+    if (c === 10) { if (has) n++; has = false; } else if (c > 32) has = true;
+  }
+  return has ? n + 1 : n;
+}
+
+export function resultPreview(result: any, maxChars = 200): string {
+  const line = linesOf(resultText(result), 1)[0] ?? "";
+  return line.length > maxChars ? `${line.slice(0, maxChars - 1)}…` : line;
+}
+
+export function formatDuration(ms: number): string {
+  if (ms < 1000) return `${Math.max(1, Math.round(ms))}ms`;
+  const s = Math.round(ms / 1000);
+  if (s < 60) return `${s}s`;
+  const m = Math.floor(s / 60), h = Math.floor(m / 60);
+  return m < 60 ? (s % 60 ? `${m}m ${s % 60}s` : `${m}m`) : (m % 60 ? `${h}h ${m % 60}m` : `${h}h`);
+}
+
+export const thinkingPhase = (ms: number): string =>
+  ms < 10_000 ? "Thinking" : ms < 20_000 ? "Still thinking" : ms < 30_000 ? "Thinking more"
+    : ms < 45_000 ? "Almost done thinking" : "Deep in thought";
+
+export function turnStats(calls: readonly Call[]): TurnStats {
+  const stats: TurnStats = { updated: 0, commands: 0, read: 0, searches: 0, listed: 0, failed: 0 };
+  for (const c of calls) {
+    const key = KIND_META[kindOf(c.name)][3];
+    if (key) stats[key]++;
+    if (c.error) stats.failed++;
+  }
+  return stats;
+}
+
+export function formatThinking(view: SegmentView, live: boolean, style: Style): string | undefined {
+  if (live && view.thinkingActive) {
+    const seg = view.thinkingSegmentMs ?? 0;
+    return seg < 10_000
+      ? style.fg("dim", `Thinking for ${style.bold(formatDuration(Math.max(1000, seg)))}`)
+      : style.fg("warning", thinkingPhase(seg).toLowerCase());
+  }
+  if (!view.thinkingActive && view.thinkingMs <= 0 && !view.thoughts.length) return undefined;
+  return style.fg("dim", `Thought for ${style.bold(formatDuration(Math.max(1000, view.thinkingMs)))}`);
+}
+
+/** One category line per count, in Claude Code's order, with live/past tense. */
+export function summaryParts(view: SegmentView, live: boolean, style: Style): string[] {
+  const counts: Partial<Record<Kind, number>> = {}, mcp = new Set<string>(), agents: RunningTool[] = [];
+  let mcpTotal = 0;
+  const scan = (list: readonly RunningTool[], active: boolean) => {
+    for (const c of list) {
+      if (c.folded === false) continue;
+      const k = kindOf(c.name);
+      counts[k] = (counts[k] ?? 0) + 1;
+      if (k === "mcp") { mcp.add(mcpLabel(c.name)); mcpTotal++; }
+      else if (active && k === "agent") agents.push(c);
+    }
+  };
+  scan(view.calls, false);
+  if (live) scan(view.running, true);
+  const parts: string[] = [], bold = (s: string) => style.bold(s);
+  const add = (k: Kind, one: string, many?: string) => {
+    const n = counts[k] ?? 0;
+    if (n > 0) parts.push(`${KIND_META[k][live ? 1 : 2]} ${qty(n, one, many, bold)}`);
+  };
+  for (const [k, one, many] of CAT_ORDER) add(k, one, many);
+  if (mcpTotal > 0) {
+    const names = bold([...mcp].slice(0, 3).join(", "));
+    parts.push(`${live ? "calling" : "called"} ${names}${mcpTotal > 1 ? ` ${qty(mcpTotal, "time", undefined, bold)}` : ""}`);
+  }
+  if (live && agents.length === 1 && agents[0].label) {
+    const done = (counts.agent ?? 0) - 1;
+    if (done > 0) parts.push(`ran ${qty(done, "agent", undefined, bold)}`);
+    parts.push(`running agent · ${agents[0].label}`);
+  } else add("agent", "agent");
+  add("other", "tool");
+  add("bash", "shell command");
+  return parts;
+}
+
+type Memo<R> = { d: unknown[]; out: R };
+const summaryMemo = new WeakMap<SegmentView, Memo<string | undefined>>();
+const expandedMemo = new WeakMap<SegmentView, Memo<string[]>>();
+const resultMemo = new WeakMap<object, Memo<string[]>>();
+
+function memo<K extends object, R>(cache: WeakMap<K, Memo<R>>, key: K, d: unknown[], fn: () => R): R {
+  const hit = cache.get(key);
+  if (hit) {
+    let same = true;
+    for (let i = 0; i < d.length; i++) if (d[i] !== hit.d[i]) { same = false; break; }
+    if (same) return hit.out;
+  }
+  const out = fn();
+  cache.set(key, { d, out });
+  return out;
+}
+
+const viewDeps = (v: SegmentView, s: Style): unknown[] => [
+  s, v.calls, v.calls.length, v.calls.at(-1), v.thoughts, v.thoughts.length, v.thoughts.at(-1),
+  v.running, v.running.length, v.running.at(-1),
+];
+
+export const formatToolCall = (name: string, label: string, cwd: string, style: Style): string => {
+  const short = shortLabel(name, label, cwd);
+  return `${style.fg("success", BULLET)} ${style.bold(displayName(name))}${short ? style.fg("muted", `(${short})`) : ""}`;
+};
+
+export function formatSummaryLine(view: SegmentView, o: SummaryOptions): string | undefined {
+  if (view.summary) return view.summary;
+  const deps = [...viewDeps(view, o.style), view.thinkingMs, view.thinkingSegmentMs, view.live, view.thinkingActive, o.live, o.expanded, o.hint];
+  return memo(summaryMemo, view, deps, () => {
+    const leading = formatThinking(view, o.live, o.style), parts = summaryParts(view, o.live, o.style);
+    if (!leading && !parts.length) return undefined;
+    const body = [leading, ...parts.map((p) => o.style.fg("dim", p))].filter(Boolean).join(", ") + (o.live ? "…" : "");
+    const failed = view.calls.filter((c) => c.error && c.folded !== false).length;
+    const marker = parts.length ? o.style.fg("success", BULLET) : o.style.fg("dim", "∴");
+    const hint = o.expanded || !o.hint ? "" : o.style.fg("dim", ` (${o.hint})`);
+    return `${marker} ${body}${failed > 0 ? o.style.fg("error", `, ${failed} failed`) : ""}${hint}`;
+  });
+}
+
+export function formatExpandedLines(view: SegmentView, style: Style): string[] {
+  return memo(expandedMemo, view, viewDeps(view, style), () => {
+    const out = view.thoughts.map((t) => `  ${style.fg("dim", style.italic(t))}`);
+    for (const [list, done] of [[view.calls, true], [view.running, false]] as [readonly Call[], boolean][]) {
+      for (const c of list) {
+        if (c.folded === false) continue;
+        out.push(`  ${formatToolCall(c.name, c.label, "", style)}`);
+        const ms = done && typeof c.ms === "number" ? ` in ${formatDuration(c.ms)}` : "";
+        const detail = !done ? "running…" : c.error ? `failed${ms}` : `${c.preview || "done"}${ms}`;
+        out.push(`    ${style.fg("dim", "⎿  ")}${style.fg(done && c.error ? "error" : "dim", detail)}`);
+      }
+    }
+    return out;
+  });
+}
+
+const diffTone = (l: string) => (l[0] === "+" ? "success" : l[0] === "-" ? "error" : l.startsWith("@@") ? "accent" : "dim");
+const row = (s: Style, text: string, tone = "dim") => `${PAD}${s.fg(tone, text)}`;
+const capped = (head: string, items: string[], limit: number, render: (l: string) => string, tail: string) =>
+  items.length > limit ? [head, ...items.slice(0, limit).map(render), tail] : [head, ...items.map(render)];
+
+function editRows(v: ToolResultView, prefix: string, path: string): string[] {
+  const diff = String(v.result.details.diff).split("\n");
+  let adds = 0, dels = 0;
+  for (const l of diff) if (l[0] === "+" && !l.startsWith("+++")) adds++; else if (l[0] === "-" && !l.startsWith("---")) dels++;
+  const head = `${prefix}${v.style.fg("dim", `Updated ${path} (+${adds} -${dels})`)}`;
+  return v.expanded ? capped(head, diff, 40, (l) => row(v.style, l, diffTone(l)), row(v.style, `… ${diff.length - 40} more lines`)) : [head];
+}
+
+function writeRows(v: ToolResultView, prefix: string, path: string): string[] {
+  const content = String(v.args?.content ?? ""), count = content ? content.split("\n").length : 0;
+  const head = `${prefix}${v.style.fg("dim", `Wrote ${qty(count, "line")} to ${path}`)}`;
+  return v.expanded ? capped(head, content.split("\n"), 20, (l) => row(v.style, cleanLine(l)), row(v.style, "…")) : [head];
+}
+
+function readRows(v: ToolResultView, prefix: string): string[] {
+  const text = resultText(v.result), count = countLines(text);
+  const image = v.name === "read" && Array.isArray(v.result?.content) && v.result.content.some((b: any) => b?.type === "image");
+  const label = v.name === "ls" ? `Listed ${qty(count, "entry", "entries")}` : image ? "Read image" : count > 0 ? `Read ${qty(count, "line")}` : "Read";
+  const head = `${prefix}${v.style.fg("dim", label)}`;
+  return v.expanded ? [head, ...linesOf(text, 15).map((l) => row(v.style, l))] : [head];
+}
+function genericRows(v: ToolResultView, prefix: string): string[] {
+  const text = resultText(v.result), dur = v.durationMs && v.durationMs > 0 ? ` (${formatDuration(v.durationMs)})` : "";
+  const shown = linesOf(text, v.expanded ? 15 : 1);
+  if (!shown.length) return [`${prefix}${v.style.fg("dim", `done${dur}`)}`];
+  const out = shown.map((l, i) => `${i ? PAD : prefix}${v.style.fg("dim", l.length > 300 ? `${l.slice(0, 299)}…` : l)}`);
+  if (!v.expanded) {
+    const total = countLines(text);
+    if (total > 1) out[0] += v.style.fg("dim", ` (+${total - 1} more lines)`);
+    if (dur) out[0] += v.style.fg("dim", dur);
+  }
+  return out;
+}
+
+export function formatToolResult(v: ToolResultView): string[] {
+  const target: object = v.result && typeof v.result === "object" ? v.result : v;
+  const pathArg = v.args?.path ?? v.args?.file_path;
+  const deps = [v.name, v.isPartial, v.isError, v.expanded, v.durationMs, v.cwd, pathArg, v.args?.content, v.result?.content, v.result?.output, v.result?.stdout, v.result?.details?.diff, v.style];
+  return memo(resultMemo, target, deps, () => {
+    const prefix = `  ${v.style.fg("dim", "⎿  ")}`;
+    if (v.isPartial) return [`${prefix}${v.style.fg("dim", "running…")}`];
+    if (v.isError) return [`${prefix}${v.style.fg("error", linesOf(resultText(v.result), 1)[0] ?? "failed")}`];
+    const path = shortLabel(v.name, String(pathArg ?? ""), v.cwd) || "file";
+    if (v.name === "edit" && v.result?.details?.diff) return editRows(v, prefix, path);
+    if (v.name === "write") return writeRows(v, prefix, path);
+    if (v.name === "read" || v.name === "ls") return readRows(v, prefix);
+    return genericRows(v, prefix);
+  });
+}
+
+export function formatDurationLine(durationMs: number, aborted: boolean, style: Style, stats?: TurnStats, hint?: string): string {
+  const head = `${style.fg("accent", "✻")} ${style.fg("dim", `${aborted ? "Interrupted after" : "Worked for"} ${formatDuration(durationMs)}`)}`;
+  const parts: string[] = [];
+  if (stats) for (const [k, fmt, color] of STAT_SPECS) if (stats[k] > 0 && parts.length < 3) parts.push(style.fg(color, fmt(stats[k])));
+  const summary = parts.join(style.fg("dim", " · "));
+  return `${head}${summary ? ` · ${summary}` : ""}${hint ? style.fg("dim", ` (${hint})`) : ""}`;
 }

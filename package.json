@@ -1,7 +1,7 @@
 {
-  "name": "pi-turn-fold",
+  "name": "tui-turn-fold",
   "version": "0.1.0",
-  "description": "Fold a pi turn's thinking and tool calls into one Claude Code-style line; click or ctrl+o to expand.",
+  "description": "One line per pi turn: fold thinking and tool calls into a Claude Code-style summary; click or ctrl+o to expand.",
   "type": "module",
   "keywords": [
     "pi-package",
@@ -15,11 +15,11 @@
   "author": "lvhao",
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/lvhao/turn-fold.git"
+    "url": "git+https://github.com/lvhao/tui-turn-fold.git"
   },
-  "homepage": "https://github.com/lvhao/turn-fold#readme",
+  "homepage": "https://github.com/lvhao/tui-turn-fold#readme",
   "bugs": {
-    "url": "https://github.com/lvhao/turn-fold/issues"
+    "url": "https://github.com/lvhao/tui-turn-fold/issues"
   },
   "files": [
     "src",
@@ -27,13 +27,22 @@
     "LICENSE"
   ],
   "scripts": {
-    "test": "bun test"
+    "test": "bun test",
+    "typecheck": "tsc --noEmit"
   },
   "peerDependencies": {
     "@earendil-works/pi-coding-agent": "*",
     "@earendil-works/pi-tui": "*"
   },
   "pi": {
-    "extensions": ["./src/index.ts"]
+    "extensions": [
+      "./src/index.ts"
+    ]
+  },
+  "devDependencies": {
+    "@earendil-works/pi-coding-agent": "^1.8.0",
+    "@earendil-works/pi-tui": "^1.8.0",
+    "@types/bun": "^1.4.5",
+    "typescript": "^7.0.2"
   }
 }

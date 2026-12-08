@@ -1,289 +1,217 @@
 /**
- * Pi host adapter for pi-turn-fold.
- *
- * The state machine lives in `session.ts` and the pure formatting in
- * `format.ts`; this file only wires the extension API, the status bar and the
- * TUI components together.
+ * Pi host adapter for tui-turn-fold: wires extension events, the status line,
+ * and entry/tool renderers to `session.ts` and `format.ts`.
  */
-import type {
-  ExtensionAPI,
-  ExtensionContext,
-  ToolRenderers,
-} from "@earendil-works/pi-coding-agent";
-import { formatDuration } from "./format.ts";
+import type { ExtensionAPI, ExtensionContext, ToolRenderers } from "@earendil-works/pi-coding-agent";
+import { MouseRegion, sliceByColumn, stripTerminalSequences, truncateToWidth, visibleWidth, type Component } from "@earendil-works/pi-tui";
 import {
-  blankToolRenderers,
-  compactToolRenderers,
-  durationEntryComponent,
-  summaryEntryComponent,
-} from "./render.ts";
+  callLabel, displayName, formatDuration, formatDurationLine, formatExpandedLines, formatSummaryLine,
+  formatToolCall, formatToolResult, isKnownTool, isReadOnlyTool, presentVerb,
+  type FoldMode, type SegmentView, type TurnStats,
+} from "./format.ts";
 import { TurnFoldSession, type StatusInfo } from "./session.ts";
-import {
-  displayName,
-  isKnownTool,
-  isReadOnlyTool,
-  presentVerb,
-  type FoldMode,
-} from "./tools.ts";
 
-const FRAMES =
-  process.env.TERM === "xterm-ghostty"
-    ? ["·", "✢", "✳", "✶", "✻", "✻"]
-    : ["·", "✢", "✳", "✶", "✻", "✽"];
-const FRAME_MS = 80;
-const STATUS_MS = 500;
+const FRAMES = process.env.TERM === "xterm-ghostty" ? ["·", "✢", "✳", "✶", "✻", "✻"] : ["·", "✢", "✳", "✶", "✻", "✽"];
+const FRAME_MS = 80, STATUS_MS = 500;
+const EMPTY: Component = { render: () => [], invalidate() {} };
+const BLANK: ToolRenderers = { renderShell: "self", renderCall: () => EMPTY, renderResult: () => EMPTY };
 
-const state: { mode: FoldMode } = { mode: "smart" };
-let session: TurnFoldSession | undefined;
-let sessionCtx: ExtensionContext | undefined;
-let statusTimer: ReturnType<typeof setInterval> | undefined;
-let lastStatus: string | undefined;
-const expandedIds = new Set<string>();
-const hints = { interrupt: "esc to interrupt", expand: "ctrl+o to expand" };
-
+/** Legacy `off` configs fall back to `smart`; `compact` sessions stay compact. */
 function readMode(entries: readonly any[]): FoldMode {
-  for (let index = entries.length - 1; index >= 0; index--) {
-    const entry = entries[index];
-    if (entry?.type !== "custom" || entry.customType !== "turn-fold-config") continue;
-    const mode = entry.data?.mode;
-    if (mode === "smart" || mode === "compact" || mode === "off") return mode;
+  for (let i = entries.length - 1; i >= 0; i--) {
+    const mode = entries[i]?.customType === "turn-fold-config" ? entries[i].data?.mode : undefined;
+    if (mode === "compact") return "compact";
+    if (mode === "smart" || mode === "off") return "smart";
   }
   return "smart";
 }
 
-function applyModeUi(mode: FoldMode, ctx: ExtensionContext): void {
-  if (!ctx.ui) return;
-  if (mode === "off") {
-    stopStatusTimer(ctx);
-    ctx.ui.setHiddenThinkingLabel?.(undefined);
-    ctx.ui.setWorkingIndicator?.(undefined);
-    return;
-  }
+/** Cut at a word boundary by display columns rather than UTF-16 code units. */
+function clip(text: string, budget: number): string {
+  if (visibleWidth(text) <= budget) return text;
+  const cut = sliceByColumn(text, 0, Math.max(1, budget - 1), true);
+  const space = cut.lastIndexOf(" ");
+  return `${(space > budget * 0.5 ? cut.slice(0, space) : cut).trimEnd()}…`;
+}
 
-  ctx.ui.setHiddenThinkingLabel?.("");
-  const fg = ctx.ui.theme?.fg?.bind(ctx.ui.theme);
-  ctx.ui.setWorkingIndicator?.({
-    frames: FRAMES.map((frame) => (fg ? fg("accent", frame) : frame)),
-    intervalMs: FRAME_MS,
+/** Lines that truncate to width and only re-render when the text changes. */
+function lines(getLines: () => string[]): Component {
+  let last: string[] | undefined, lastWidth = -1, cached: readonly string[] = [];
+  return {
+    render(width: number): readonly string[] {
+      const next = getLines();
+      if (last && width === lastWidth && next.length === last.length && next.every((l, i) => l === last![i])) return cached;
+      last = next; lastWidth = width;
+      return (cached = next.map((l) => truncateToWidth(l, width, "…")));
+    },
+    invalidate(): void { last = undefined; },
+  };
+}
+
+function formatStatus(info: StatusInfo, columns: number, interruptHint: string): string {
+  const tail = ` · ${formatDuration(info.elapsedMs)} · ${columns >= 72 ? interruptHint : "esc"}`;
+  const head = info.kind === "thinking" ? `${info.label}…` : `${presentVerb(info.name)} ${info.label || displayName(info.name)}`;
+  return `${clip(head, Math.max(12, columns - visibleWidth(tail) - 4))}${tail}`;
+}
+
+const expandable = (v?: SegmentView): v is SegmentView =>
+  Boolean(v && (v.thoughts.length > 0 || v.calls.some((c) => c.folded !== false) || v.running.some((c) => c.folded !== false)));
+
+/** A clickable entry: one header line, plus the expanded detail while open. */
+function foldEntry(o: {
+  id: string; key: string; expanded: boolean; theme: any; togglable?: boolean;
+  resolve: (id: string) => SegmentView | undefined; expandedIds: Set<string>;
+  head: (view: SegmentView | undefined, open: boolean, canOpen: boolean) => string | undefined;
+}): Component | undefined {
+  let open = o.expanded || o.expandedIds.has(o.key);
+  const can = (v?: SegmentView): v is SegmentView => Boolean(v && (!o.togglable || expandable(v)));
+  const render = (): string[] => {
+    const view = o.resolve(o.id), ok = can(view);
+    const first = o.head(view, ok && open, ok);
+    return !first ? [] : ok && open ? [first, ...formatExpandedLines(view, o.theme)] : [first];
+  };
+  if (!render().length) return undefined;
+  return new MouseRegion(lines(render), (ev: any) => {
+    if (ev.type !== "click" || ev.button !== "left" || !can(o.resolve(o.id))) return undefined;
+    open = !open;
+    if (open) o.expandedIds.add(o.key); else o.expandedIds.delete(o.key);
+    return { handled: true, render: true };
   });
 }
 
-function formatStatus(info: StatusInfo): string {
-  const elapsed = formatDuration(info.elapsedMs);
-  if (info.kind === "tool") {
-    const label = info.label || displayName(info.name);
-    const short = label.length > 60 ? `${label.slice(0, 59)}…` : label;
-    return `${presentVerb(info.name)} ${short}… (${elapsed} · ${hints.interrupt} · ${hints.expand})`;
-  }
-  const short = info.label.length > 60 ? `${info.label.slice(0, 59)}…` : info.label;
-  return `${short}… (${elapsed} · ${hints.interrupt})`;
-}
-
-function updateStatus(): void {
-  if (!session || !sessionCtx || state.mode === "off") return;
-  const info = session.status();
-  const text = info ? formatStatus(info) : undefined;
-  if (text === lastStatus) return;
-  lastStatus = text;
-  try {
-    sessionCtx.ui.setWorkingMessage(text);
-  } catch {
-    // The UI can be torn down before the interval is cleared.
-  }
-}
-
-function ensureStatusTimer(): void {
-  if (!session || !sessionCtx || state.mode === "off" || statusTimer) return;
-  updateStatus();
-  statusTimer = setInterval(updateStatus, STATUS_MS);
-}
-
-function stopStatusTimer(ctx?: ExtensionContext): void {
-  if (statusTimer) {
-    clearInterval(statusTimer);
-    statusTimer = undefined;
-  }
-  lastStatus = undefined;
-  const target = ctx ?? sessionCtx;
-  try {
-    target?.ui.setWorkingMessage(undefined);
-  } catch {
-    // The UI can be torn down before the interval is cleared.
-  }
-  if (ctx) sessionCtx = ctx;
-}
-
-function assistantMessage(event: any): any | undefined {
-  const message = event?.message;
-  return message?.role === "assistant" ? message : undefined;
+function compactTool(toolName: string): ToolRenderers {
+  return {
+    renderShell: "self",
+    renderCall: (args: any, theme: any, call: any): Component =>
+      lines(() => [formatToolCall(toolName, callLabel(toolName, args), call.cwd ?? "", theme)]),
+    renderResult: (result: any, opts: any, theme: any, call: any): Component =>
+      lines(() => formatToolResult({
+        name: toolName, result, args: call.args, isError: Boolean(call.isError), isPartial: Boolean(opts.isPartial),
+        expanded: Boolean(opts.expanded), durationMs: call.durationMs, style: theme, cwd: call.cwd ?? "",
+      })),
+  };
 }
 
 export default function turnFold(pi: ExtensionAPI): void {
-  const saveMode = (mode: FoldMode): void => {
-    try {
-      pi.appendEntry("turn-fold-config", { mode });
-    } catch {
-      // The session may be shutting down.
-    }
+  let mode: FoldMode = "smart";
+  let session: TurnFoldSession | undefined;
+  let ctx: ExtensionContext | undefined;
+  let timer: ReturnType<typeof setInterval> | undefined;
+  let lastStatus: string | undefined;
+  const expandedIds = new Set<string>();
+  const hints = { interrupt: "esc to interrupt", expand: "ctrl+o to expand" };
+
+  const setWorking = (target: ExtensionContext | undefined, text: string | undefined): void => {
+    try { target?.ui.setWorkingMessage(text); } catch { /* UI may be torn down. */ }
   };
 
-  pi.on("session_start", (_event: unknown, ctx: ExtensionContext) => {
-    stopStatusTimer(ctx);
-    sessionCtx = ctx;
-    expandedIds.clear();
+  const updateStatus = (): void => {
+    if (!session || !ctx) return;
+    const info = session.status();
+    const text = info ? formatStatus(info, process.stdout.columns ?? 80, hints.interrupt) : undefined;
+    if (text === lastStatus) return;
+    lastStatus = text;
+    setWorking(ctx, text);
+  };
 
-    const mode = readMode(ctx.sessionManager.getEntries());
-    state.mode = mode;
+  const ensureTimer = (): void => {
+    if (!session || !ctx || timer) return;
+    updateStatus();
+    timer = setInterval(updateStatus, STATUS_MS);
+  };
+
+  const stopTimer = (nextCtx?: ExtensionContext): void => {
+    if (timer) clearInterval(timer);
+    timer = lastStatus = undefined;
+    setWorking(nextCtx ?? ctx, undefined);
+    if (nextCtx) ctx = nextCtx;
+  };
+
+  const syncHints = (options: any): void => {
+    hints.interrupt = stripTerminalSequences(options.keyHint?.("app.interrupt", "to interrupt") ?? hints.interrupt);
+    hints.expand = stripTerminalSequences(options.keyHint?.("app.tools.expand", "to expand") ?? hints.expand);
+  };
+
+  const resolve = (id: string) => session?.resolve(id);
+
+  pi.on("session_start", (_event: unknown, nextCtx: ExtensionContext) => {
+    stopTimer(nextCtx);
+    expandedIds.clear();
+    mode = readMode(nextCtx.sessionManager.getEntries());
     session = new TurnFoldSession({
       appendEntry: (customType, data) => pi.appendEntry(customType, data),
-      getEntries: () => ctx.sessionManager.getEntries(),
+      getEntries: () => nextCtx.sessionManager.getEntries(),
       now: () => Date.now(),
       nextId: () => `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`,
-      cwd: () => ctx.sessionManager.getCwd?.() ?? ctx.cwd ?? "",
+      cwd: () => nextCtx.sessionManager.getCwd?.() ?? nextCtx.cwd ?? "",
       mode,
     });
-    applyModeUi(mode, ctx);
+    if (!nextCtx.ui) return;
+    nextCtx.ui.setHiddenThinkingLabel?.("");
+    const fg = nextCtx.ui.theme?.fg?.bind(nextCtx.ui.theme);
+    nextCtx.ui.setWorkingIndicator?.({ frames: FRAMES.map((f) => (fg ? fg("accent", f) : f)), intervalMs: FRAME_MS });
   });
 
-  pi.on("message_start", (event: any) => {
+  pi.on("message_start", (e: any) => {
     if (!session) return;
-    const message = event?.message;
-    if (message?.role === "user") {
-      session.startUserMessage();
-      ensureStatusTimer();
-      return;
-    }
-    if (message?.role === "assistant") {
-      session.startAssistantMessage(message.timestamp);
-      ensureStatusTimer();
-    }
+    if (e?.message?.role === "user") session.startUserMessage();
+    else if (e?.message?.role === "assistant") session.startAssistantMessage(e.message.timestamp);
+    else return;
+    ensureTimer();
   });
 
-  pi.on("message_update", (event: any) => {
-    if (!session) return;
-    const message = assistantMessage(event);
-    if (!message) return;
-    session.updateAssistantMessage(message.timestamp, message.content);
+  // message_update / message_end and both tool events share their argument shape.
+  const onMessage = (e: any, end: boolean): void => {
+    if (e?.message?.role !== "assistant") return;
+    const { timestamp, content } = e.message;
+    if (end) session?.endAssistantMessage(timestamp, content);
+    else session?.updateAssistantMessage(timestamp, content);
     updateStatus();
-  });
+  };
+  pi.on("message_update", (e: any) => onMessage(e, false));
+  pi.on("message_end", (e: any) => onMessage(e, true));
 
-  pi.on("message_end", (event: any) => {
-    if (!session) return;
-    const message = assistantMessage(event);
-    if (!message) return;
-    session.endAssistantMessage(message.timestamp, message.content);
+  const onTool = (e: any, end: boolean): void => {
+    const id = String(e?.toolCallId ?? "");
+    if (!session || !id) return;
+    const name = String(e.toolName ?? "?"), parent = e.parentToolCallId ? String(e.parentToolCallId) : undefined;
+    if (end) session.toolEnd(id, name, e.result, Boolean(e.isError), typeof e.durationMs === "number" ? e.durationMs : undefined, parent);
+    else session.toolStart(id, name, e.args, parent);
+    ensureTimer();
     updateStatus();
-  });
+  };
+  pi.on("tool_execution_start", (e: any) => onTool(e, false));
+  pi.on("tool_execution_end", (e: any) => onTool(e, true));
 
-  pi.on("tool_execution_start", (event: any) => {
-    if (!session) return;
-    const id = String(event?.toolCallId ?? "");
-    if (!id) return;
-    session.toolStart(
-      id,
-      String(event.toolName ?? "?"),
-      event.args,
-      event.parentToolCallId ? String(event.parentToolCallId) : undefined,
-    );
-    ensureStatusTimer();
-    updateStatus();
-  });
-
-  pi.on("tool_execution_end", (event: any) => {
-    if (!session) return;
-    const id = String(event?.toolCallId ?? "");
-    if (!id) return;
-    session.toolEnd(
-      id,
-      String(event.toolName ?? "?"),
-      event.result,
-      Boolean(event.isError),
-      typeof event.durationMs === "number" ? event.durationMs : undefined,
-      event.parentToolCallId ? String(event.parentToolCallId) : undefined,
-    );
-    updateStatus();
-  });
-
-  pi.on("agent_settled", (event: any) => {
-    if (!session) return;
-    session.settle(Boolean(event?.aborted));
-    stopStatusTimer();
-  });
-
-  pi.on("session_shutdown", () => {
-    session?.settle(false);
-    stopStatusTimer();
-  });
+  pi.on("agent_settled", (e: any) => { session?.settle(Boolean(e?.aborted)); stopTimer(); });
+  pi.on("session_shutdown", () => { session?.settle(false); stopTimer(); });
 
   pi.registerEntryRenderer<{ id: string }>("turn-fold-summary", (entry, options, theme) => {
     const id = entry.data?.id;
     if (!id) return undefined;
-    hints.interrupt =
-      options.keyHint?.("app.interrupt", "to interrupt") ?? hints.interrupt;
-    hints.expand =
-      options.keyHint?.("app.tools.expand", "to expand") ?? hints.expand;
-    const active = session;
-    if (!active) return undefined;
-    return summaryEntryComponent({
-      id,
-      resolve: (entryId) => active.resolve(entryId),
-      theme,
-      expanded: options.expanded,
-      hint: hints.expand,
-      expandedIds,
+    syncHints(options);
+    return foldEntry({
+      id, key: `summary:${id}`, theme, resolve, expanded: options.expanded, expandedIds,
+      head: (view, open) => (view ? formatSummaryLine(view, { live: view.live, expanded: open, style: theme, hint: hints.expand }) : undefined),
     });
   });
 
-  pi.registerEntryRenderer<{
-    id: string;
-    duration: number;
-    finishedAt: number;
-    aborted?: boolean;
-  }>("turn-fold-duration", (entry, _options, theme) =>
-    durationEntryComponent({
-      duration: Number(entry.data?.duration),
-      aborted: Boolean(entry.data?.aborted),
-      theme,
-    }),
-  );
-
-  pi.registerMarkdownTransformer(
-    (markdown: string) => (state.mode === "off" ? markdown : ""),
-    { messageTypes: ["assistant-thinking"] },
-  );
-
-  pi.registerToolRenderer((toolName: string, next: () => ToolRenderers | undefined) => {
-    if (state.mode === "off") return next();
-    if (state.mode === "compact") return blankToolRenderers();
-    if (isReadOnlyTool(toolName)) return blankToolRenderers();
-    if (isKnownTool(toolName)) return compactToolRenderers(toolName);
-    return next();
-  });
-
-  pi.registerCommand("turnfold", {
-    description: "Turn folding: /turnfold [smart|compact|off]",
-    handler: async (args: string, ctx: ExtensionContext) => {
-      if (!session) {
-        ctx.ui.notify("turn-fold: no active session", "warning");
-        return;
-      }
-
-      const requested = String(args ?? "").trim().toLowerCase();
-      let next: FoldMode;
-      if (requested === "smart" || requested === "compact" || requested === "off") {
-        next = requested;
-      } else if (requested === "") {
-        next = state.mode === "off" ? "smart" : "off";
-      } else {
-        ctx.ui.notify("Usage: /turnfold [smart|compact|off]", "warning");
-        return;
-      }
-
-      state.mode = next;
-      session.setMode(next);
-      applyModeUi(next, ctx);
-      saveMode(next);
-      ctx.ui.notify(`turn-fold: ${next} mode`, "info");
+  pi.registerEntryRenderer<{ id: string; duration: number; finishedAt: number; aborted?: boolean; stats?: TurnStats }>(
+    "turn-fold-duration",
+    (entry, options, theme) => {
+      syncHints(options);
+      const duration = Number(entry.data?.duration);
+      if (!Number.isFinite(duration)) return undefined;
+      return foldEntry({
+        id: String(entry.data?.id ?? ""), key: `duration:${entry.data?.id}`, theme, resolve, expanded: options.expanded, expandedIds, togglable: true,
+        head: (_view, open, canOpen) => formatDurationLine(duration, Boolean(entry.data?.aborted), theme, entry.data?.stats, canOpen && !open ? hints.expand : undefined),
+      });
     },
-  });
+  );
+
+  pi.registerMarkdownTransformer(() => "", { messageTypes: ["assistant-thinking"] });
+
+  pi.registerToolRenderer((toolName: string, next: () => ToolRenderers | undefined) =>
+    mode === "compact" || isReadOnlyTool(toolName) ? BLANK : isKnownTool(toolName) ? compactTool(toolName) : next(),
+  );
 }

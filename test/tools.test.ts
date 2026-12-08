@@ -13,7 +13,7 @@ import {
   shortLabel,
   shortPath,
   shouldSummarize,
-} from "../src/tools.ts";
+} from "../src/format.ts";
 
 describe("tool catalog", () => {
   test("knows which tools are exploration", () => {

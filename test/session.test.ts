@@ -1,7 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import { BULLET, formatSummaryLine, type Style } from "../src/format.ts";
 import { TurnFoldSession } from "../src/session.ts";
-import type { FoldMode } from "../src/tools.ts";
+import type { FoldMode } from "../src/format.ts";
 
 const style: Style = {
   fg(_color: string, text: string) {
@@ -42,7 +42,7 @@ function makeSession(mode: FoldMode = "smart") {
 }
 
 describe("turn fold session", () => {
-  test("folds a smart read turn into a summary, a final, and a duration", () => {
+  test("folds a smart read turn into a final and a duration ledger line", () => {
     const h = makeSession("smart");
     h.session.startUserMessage();
     h.session.startAssistantMessage(10);
@@ -63,16 +63,16 @@ describe("turn fold session", () => {
     );
     h.session.settle(false);
 
-    const summaries = h.of("turn-fold-summary");
+    // The live scrollback fold is gone; only the settled ledger line remains.
+    expect(h.of("turn-fold-summary")).toHaveLength(0);
     const finals = h.of("turn-fold-final");
     const durations = h.of("turn-fold-duration");
-    expect(summaries).toHaveLength(1);
     expect(finals).toHaveLength(1);
     expect(durations).toHaveLength(1);
+    expect(durations[0].data.stats).toMatchObject({ read: 1, commands: 0, failed: 0 });
 
     const final = finals[0].data;
     expect(final.v).toBe(3);
-    expect(final.id).toBe(summaries[0].data.id);
     expect(final.calls).toHaveLength(1);
     expect(final.calls[0]).toMatchObject({
       name: "read",
@@ -116,7 +116,28 @@ describe("turn fold session", () => {
 
     expect(h.of("turn-fold-summary")).toHaveLength(0);
     expect(h.of("turn-fold-final")).toHaveLength(0);
-    expect(h.of("turn-fold-duration")).toHaveLength(1);
+    const duration = h.of("turn-fold-duration")[0].data;
+    expect(duration.stats).toMatchObject({ commands: 1, failed: 0 });
+    // No detail entry exists, so the ledger line must not offer an empty fold.
+    expect(h.session.resolve(duration.id)).toBeUndefined();
+  });
+
+  test("a closed action-only turn never advertises an empty fold", () => {
+    const h = makeSession("smart");
+    h.session.startUserMessage();
+    h.session.startAssistantMessage(10);
+    h.session.endAssistantMessage(10, [
+      { type: "toolCall", id: "b1", name: "bash", arguments: { command: "bun test" } },
+    ]);
+    h.session.toolStart("b1", "bash", { command: "bun test" });
+    h.session.startUserMessage();
+    h.advance(50);
+    h.session.toolEnd("b1", "bash", { content: [{ type: "text", text: "ok" }] }, false, 50);
+
+    const duration = h.of("turn-fold-duration")[0].data;
+    expect(duration.stats).toMatchObject({ commands: 1, failed: 0 });
+    expect(h.of("turn-fold-final")).toHaveLength(0);
+    expect(h.session.resolve(duration.id)).toBeUndefined();
   });
 
   test("compact mode folds a bash-only turn", () => {
@@ -130,9 +151,10 @@ describe("turn fold session", () => {
     h.session.toolEnd("b1", "bash", { content: [{ type: "text", text: "PASS" }] }, false, 100);
     h.session.settle(false);
 
-    expect(h.of("turn-fold-summary")).toHaveLength(1);
+    expect(h.of("turn-fold-summary")).toHaveLength(0);
     const final = h.of("turn-fold-final")[0].data;
     expect(final.calls[0].folded).toBe(true);
+    expect(h.of("turn-fold-duration")[0].data.stats).toMatchObject({ commands: 1 });
 
     const view = h.session.resolve(final.id)!;
     const line = formatSummaryLine(view, {
@@ -329,7 +351,7 @@ describe("turn fold session", () => {
     h.session.toolEnd("b2", "bash", { content: [{ type: "text", text: "ok" }] }, false, 10);
     h.session.settle(false);
 
-    expect(h.of("turn-fold-summary")).toHaveLength(1);
+    expect(h.of("turn-fold-summary")).toHaveLength(0);
     const finals = h.of("turn-fold-final");
     expect(finals).toHaveLength(1);
     expect(finals[0].data.calls[0]).toMatchObject({ name: "bash", folded: true });
@@ -344,7 +366,7 @@ describe("turn fold session", () => {
     h.session.toolEnd("r1", "read", { content: [{ type: "text", text: "x" }] }, false, 10);
     h.session.settle(false);
 
-    expect(h.of("turn-fold-summary")).toHaveLength(1);
+    expect(h.of("turn-fold-summary")).toHaveLength(0);
     expect(h.of("turn-fold-final")).toHaveLength(1);
   });
 
@@ -364,7 +386,7 @@ describe("turn fold session", () => {
     expect(h.of("turn-fold-summary")).toHaveLength(0);
   });
 
-  test("thinking fold lands once above the first tool of a step", () => {
+  test("thinking never writes a scrollback fold line", () => {
     const h = makeSession("smart");
     h.session.startUserMessage();
     h.session.startAssistantMessage(10);
@@ -374,10 +396,11 @@ describe("turn fold session", () => {
       { type: "thinking", thinking: "plan" },
       { type: "toolCall", id: "r1", name: "read", arguments: { path: "/repo/src/a.ts" } },
     ]);
-    expect(h.of("turn-fold-summary")).toHaveLength(1);
+    expect(h.of("turn-fold-summary")).toHaveLength(0);
+    expect(h.session.resolve("id1")?.thoughts).toEqual(["plan"]);
   });
 
-  test("finalizes an idle prior segment when the next assistant step starts", () => {
+  test("one user turn yields one final across all assistant steps", () => {
     const h = makeSession("smart");
     h.session.startUserMessage();
     h.session.startAssistantMessage(10);
@@ -387,10 +410,22 @@ describe("turn fold session", () => {
     h.session.toolStart("r1", "read", { path: "/repo/src/a.ts" });
     h.session.toolEnd("r1", "read", { content: [{ type: "text", text: "ok" }] }, false, 20);
 
-    // Step 2 starts in the same turn; step 1 is already idle so it finalizes.
+    // Step 2 belongs to the same user turn: still no scrollback fold or early final.
     h.session.startAssistantMessage(20);
-    expect(h.of("turn-fold-final")).toHaveLength(1);
-    expect(h.of("turn-fold-final")[0].data.calls[0].label).toBe("src/a.ts");
+    h.session.endAssistantMessage(20, [
+      { type: "toolCall", id: "r2", name: "read", arguments: { path: "/repo/src/b.ts" } },
+    ]);
+    h.session.toolStart("r2", "read", { path: "/repo/src/b.ts" });
+    h.session.toolEnd("r2", "read", { content: [{ type: "text", text: "ok" }] }, false, 20);
+
+    expect(h.of("turn-fold-summary")).toHaveLength(0);
+    expect(h.of("turn-fold-final")).toHaveLength(0);
+
+    h.session.settle(false);
+    const finals = h.of("turn-fold-final");
+    expect(finals).toHaveLength(1);
+    expect(finals[0].data.calls).toHaveLength(2);
+    expect(finals[0].data.calls.map((call: any) => call.label)).toEqual(["src/a.ts", "src/b.ts"]);
   });
 
   test("a running unfolded tool does not keep a finished read fold live", () => {
@@ -402,7 +437,7 @@ describe("turn fold session", () => {
       { type: "toolCall", id: "b1", name: "bash", arguments: { command: "npm test" } },
     ]);
     h.session.toolStart("r1", "read", { path: "/repo/src/a.ts" });
-    const id = h.of("turn-fold-summary")[0].data.id;
+    const id = "id1"; // the turn created by startUserMessage
     expect(h.session.resolve(id)?.live).toBe(true);
 
     h.session.toolEnd("r1", "read", { content: [{ type: "text", text: "ok" }] }, false, 20);
