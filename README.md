@@ -69,7 +69,7 @@ pi install ./tui-turn-fold
 - **Load order** — it only touches presentation: no tools, no commands, no config. Tool rows go through `registerToolRenderer`, which chains in extension load order (`next()` falls through to the remaining resolvers), so it fills in renderers for known tools and leaves everything else untouched.
 - **Scope** — folding applies to every session in this pi install. Nothing enters the LLM context: bars are custom session entries holding ids and short previews, and expanding rehydrates the real result from session messages.
 - **Turn it off** — `pi -ne` (or uninstalling the package) restores pi's stock transcript; there is no runtime toggle by design.
-- **Version pinning** — `pi install npm:tui-turn-fold@0.1.0` to hold a version. The only runtime peers are pi's own `@earendil-works/pi-coding-agent` and `@earendil-works/pi-tui`.
+- **Version pinning** — `pi install npm:tui-turn-fold@0.1.1` to hold a version. The only runtime peers are pi's own `@earendil-works/pi-coding-agent` and `@earendil-works/pi-tui`.
 - **Coexistence** — for the tools it knows, this package's renderer wins over the rest of the chain; unknown tools and everything it does not fold fall through to `next()`, so other extensions keep their rows.
 
 ## Keys
