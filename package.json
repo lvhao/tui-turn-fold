@@ -1,6 +1,6 @@
 {
   "name": "tui-turn-fold",
-  "version": "0.1.1",
+  "version": "0.1.2",
   "description": "One line per pi turn: fold thinking and tool calls into a Claude Code-style summary; click or ctrl+o to expand.",
   "type": "module",
   "keywords": [
