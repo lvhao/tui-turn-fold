@@ -88,15 +88,21 @@ function clickableRows(getRows: () => { text: string; meta?: string; arrow?: str
   };
 }
 
-/** A clickable entry: one header line; while open, one line per action, and detail on demand. */
-function foldEntry(o: {
+/**
+ * A clickable entry: one header line; while open, one line per action, and detail on demand.
+ * Exported so the interaction tests can drive the real row component.
+ */
+export function foldEntry(o: {
   id: string; key: string; expanded: boolean; theme: any; togglable?: boolean; allowEmpty?: boolean; cwd: () => string;
   resolve: (id: string) => SegmentView | undefined; expandedIds: Set<string>;
   visible?: (view: SegmentView | undefined) => boolean;
   head: (view: SegmentView | undefined, open: boolean, canOpen: boolean) => string | undefined;
 }): Component | undefined {
   let open = o.expanded || o.expandedIds.has(o.key);
-  const detailIds = new Set<number>();
+  // Detail state lives on the action's stable key: a tool call id or a thought's index.
+  // Row positions shift when the stream inserts a new action, so an index here would follow
+  // whatever row happens to land on that number next.
+  const detailIds = new Set<string>();
   const can = (v?: SegmentView): v is SegmentView => Boolean(v && (!o.togglable || expandable(v)));
   const buildRows = (): { text: string; meta?: string; arrow?: string; onClick?: () => void }[] => {
     const view = o.resolve(o.id);
@@ -115,8 +121,8 @@ function foldEntry(o: {
       });
     }
     if (!(ok && open)) return rows;
-    formatActionRows(view, o.theme, o.cwd()).forEach((action, index) => {
-      const detailOpen = detailIds.has(index);
+    formatActionRows(view, o.theme, o.cwd()).forEach((action) => {
+      const detailOpen = detailIds.has(action.key);
       rows.push({
         text: action.label,
         meta: action.meta,
@@ -124,7 +130,7 @@ function foldEntry(o: {
         arrow: action.hasDetail ? (detailOpen ? "▾" : "▸") : undefined,
         onClick: () => {
           if (!action.hasDetail) return;
-          if (detailOpen) detailIds.delete(index); else detailIds.add(index);
+          if (detailOpen) detailIds.delete(action.key); else detailIds.add(action.key);
         },
       });
       if (detailOpen) for (const line of action.detail) rows.push({ text: line });
