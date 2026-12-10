@@ -67,7 +67,8 @@ const KIND_META: Record<Kind, [string, string, string, (keyof TurnStats)?]> = {
   mcp: ["Calling", "", ""], other: ["Calling", "calling", "called"],
 };
 const CAT_ORDER: [Kind, string, string?][] = [["edit", "file"], ["search", "pattern"], ["read", "file"], ["list", "directory", "directories"]];
-const ANSI = new RegExp("\\x1b\\[[0-9;?]*[ -/]*[@-~]", "g");
+// CSI colors/cursor moves plus OSC 8 hyperlinks, so model text cannot drive the terminal.
+const ANSI = /\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)/g;
 const PAD = "     ";
 /** Claude Code's result marker, indented under a `⏺` row. */
 const foldPrefix = (s: Style): string => `  ${s.fg("dim", "⎿ \u00a0")}`;
@@ -402,10 +403,10 @@ export function formatActionRows(view: SegmentView, style: Style, cwd = ""): Act
       const raw = thought.split(/\r?\n/);
       const clipThought = (text: string): string =>
         text.length > MAX_THOUGHT_CHARS ? `${text.slice(0, MAX_THOUGHT_CHARS - 1)}…` : text;
-      const head = clipThought(raw[0]?.trimEnd() ?? "");
+      const head = clipThought(cleanLine(raw[0] ?? ""));
       // The label already shows the first line; detail starts at the second and keeps the rail.
       const detail = raw.slice(1, MAX_THOUGHT_LINES).map((line) => {
-        const text = line.trimEnd();
+        const text = cleanLine(line);
         return text ? `  ${style.fg("dim", `│ ${style.italic(clipThought(text))}`)}` : "";
       });
       if (raw.length > MAX_THOUGHT_LINES) {

@@ -309,6 +309,17 @@ describe("fold summary", () => {
     expect(rows[0]!.detail).toEqual([]);
   });
 
+  test("strips terminal escapes and hyperlinks from thinking", () => {
+    const rows = formatActionRows(view({
+      thoughts: ["\u001b[2Jplan \u001b[31mred\u001b[0m", "line\u001b]8;;https://evil.example\u001b\\click\u001b]8;;\u001b\\"],
+    }), style);
+    const output = rows.flatMap((row) => [row.label, ...row.detail]).join("\n");
+    expect(output).not.toContain("\u001b");
+    expect(output).not.toContain("evil.example");
+    expect(output).toContain("plan red");
+    expect(output).toContain("click");
+  });
+
   test("a failed call flips the bullet tone", () => {
     const tone: string[] = [];
     const colored: Style = { ...style, fg: (color, text) => { tone.push(color); return text; } };
