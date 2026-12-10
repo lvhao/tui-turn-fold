@@ -120,9 +120,10 @@ function foldEntry(o: {
       rows.push({
         text: action.label,
         meta: action.meta,
-        arrow: action.detail.length ? (detailOpen ? "▾" : "▸") : undefined,
+        // hasDetail keeps the arrow cheap: the detail array is only built once it is opened.
+        arrow: action.hasDetail ? (detailOpen ? "▾" : "▸") : undefined,
         onClick: () => {
-          if (!action.detail.length) return;
+          if (!action.hasDetail) return;
           if (detailOpen) detailIds.delete(index); else detailIds.add(index);
         },
       });
