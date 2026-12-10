@@ -83,9 +83,18 @@ export const shouldSummarize = (name: string, mode: FoldMode): boolean =>
   mode === "compact" || (mode === "smart" && (isReadOnlyTool(name) || kindOf(name) === "bash"));
 export const cleanLine = (text: string): string => text.replace(ANSI, "").replace(/[\r\n\t]+/g, " ").trim();
 export const shortPath = (path: string, cwd: string): string => (path && cwd && path.startsWith(`${cwd}/`) ? path.slice(cwd.length + 1) : path);
+const CD_PREFIX = /^cd\s+(?:"([^"]+)"|'([^']+)'|(\S+))\s*&&\s*/;
+/** A shell label leads with its command, not with the cwd the session already shows. */
+const shellLabel = (label: string, cwd: string): string => {
+  const cd = CD_PREFIX.exec(label);
+  if (!cd) return label;
+  const dir = cd[1] ?? cd[2] ?? cd[3];
+  return dir === cwd || dir === `${cwd}/` ? label.slice(cd[0].length) : label;
+};
 export const shortLabel = (name: string, label: string, cwd: string): string => {
   const k = kindOf(name);
-  return k === "read" || k === "edit" || k === "list" ? shortPath(label, cwd) : label;
+  if (k === "read" || k === "edit" || k === "list") return shortPath(label, cwd);
+  return k === "bash" ? shellLabel(label, cwd) : label;
 };
 export const mcpLabel = (name: string): string => {
   const p = name.split("__").filter(Boolean);
@@ -242,9 +251,9 @@ const viewDeps = (v: SegmentView, s: Style): unknown[] => [
   v.running, v.running.length, v.running.at(-1),
 ];
 
-export const formatToolCall = (name: string, label: string, cwd: string, style: Style): string => {
+export const formatToolCall = (name: string, label: string, cwd: string, style: Style, failed = false): string => {
   const short = shortLabel(name, label, cwd);
-  return `${style.fg("success", BULLET)} ${style.bold(displayName(name))}${short ? `(${short})` : ""}`;
+  return `${style.fg(failed ? "error" : "success", BULLET)} ${style.bold(displayName(name))}${short ? `(${short})` : ""}`;
 };
 
 const DOT = " · ";
@@ -292,7 +301,7 @@ export function formatTurnLine(view: SegmentView, style: Style): string | undefi
 }
 
 function expandedCallRows(c: Call, done: boolean, style: Style, cwd: string): string[] {
-  const out = [`  ${formatToolCall(c.name, c.label, "", style)}`];
+  const out = [`  ${formatToolCall(c.name, c.label, cwd, style, Boolean(c.error))}`];
   if (!done) {
     out.push(`  ${foldPrefix(style)}${style.fg("dim", "running…")}`);
   } else if (c.result !== undefined) {
@@ -319,7 +328,7 @@ export function formatExpandedLines(view: SegmentView, style: Style, cwd = ""): 
         const text = line.trimEnd();
         if (!text) return "";
         const clipped = text.length > MAX_THOUGHT_CHARS ? `${text.slice(0, MAX_THOUGHT_CHARS - 1)}…` : text;
-        return `  ${style.fg("dim", style.italic(clipped))}`;
+        return `  ${style.fg("dim", `│ ${style.italic(clipped)}`)}`;
       });
       if (raw.length > MAX_THOUGHT_LINES) {
         rows.push(`  ${style.fg("dim", `… +${raw.length - MAX_THOUGHT_LINES} lines`)}`);
@@ -345,6 +354,8 @@ export function formatExpandedLines(view: SegmentView, style: Style, cwd = ""): 
 export interface ActionRow {
   /** One line per action; the right-hand arrow opens its detail. */
   label: string;
+  /** Scan column: how long the action took, or why it could not finish. */
+  meta?: string;
   detail: string[];
 }
 
@@ -366,18 +377,27 @@ export function formatActionRows(view: SegmentView, style: Style, cwd = ""): Act
       }
       const head = (raw[0] ?? "").trimEnd();
       const label = head ? `${head.slice(0, MAX_THOUGHT_CHARS - 1)}${head.length > MAX_THOUGHT_CHARS ? "…" : ""}` : "Thought";
-      return { label: `  ${style.fg("dim", style.italic(label))}`, detail };
+      // Thinking is not a tool call: a quiet rail keeps it distinct in the ledger.
+      return { label: `  ${style.fg("dim", `│ ${style.italic(label)}`)}`, detail };
+
     };
     const thoughtRows = view.thoughts.slice(-MAX_THOUGHTS).map(thoughtBlock);
     if (view.thoughts.length > MAX_THOUGHTS) {
       thoughtRows.unshift({
-        label: `  ${style.fg("dim", `… +${view.thoughts.length - MAX_THOUGHTS} earlier thoughts`)}`,
+        label: `  ${style.fg("dim", `│ … +${view.thoughts.length - MAX_THOUGHTS} earlier thoughts`)}`,
         detail: [],
       });
     }
     const callRow = (c: Call, done: boolean): ActionRow => {
       const lines = expandedCallRows(c, done, style, cwd);
-      return { label: lines[0], detail: lines.slice(1) };
+      const meta = !done
+        ? style.fg("dim", "running…")
+        : c.error
+          ? style.fg("error", "failed")
+          : typeof c.ms === "number"
+            ? style.fg("dim", formatDuration(c.ms))
+            : undefined;
+      return { label: lines[0], meta, detail: lines.slice(1) };
     };
     const callRows = view.calls.filter(isFolded).map((c) => callRow(c, true));
     const runningRows = view.running.filter(isFolded).map((c) => callRow(c, false));

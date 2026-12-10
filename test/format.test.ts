@@ -255,6 +255,33 @@ describe("fold summary", () => {
     expect(rows[1].detail.join("\n")).toContain("plan");
   });
 
+  test("the action ledger carries duration, failure and running state", () => {
+    const rows = formatActionRows(view({
+      calls: [
+        { name: "read", label: "a.ts", ms: 120 },
+        { name: "bash", label: "npm test", error: true, ms: 900 },
+        { name: "ls", label: "src" },
+      ],
+      running: [{ name: "grep", label: "TODO" }],
+    }), style);
+    expect(rows[0]!.meta).toBe("running…");
+    expect(rows[1]!.meta).toBeUndefined();
+    expect(rows[2]!.meta).toBe("failed");
+    expect(rows[3]!.meta).toBe("120ms");
+  });
+
+  test("thinking keeps its own rail in the expanded ledger", () => {
+    const rows = formatActionRows(view({ thoughts: ["plan"] }), style);
+    expect(rows[0]!.label).toBe("  │ plan");
+  });
+
+  test("a failed call flips the bullet tone", () => {
+    const tone: string[] = [];
+    const colored: Style = { ...style, fg: (color, text) => { tone.push(color); return text; } };
+    formatActionRows(view({ calls: [{ name: "read", label: "a.ts", error: true }] }), colored);
+    expect(tone).toContain("error");
+  });
+
   test("caps the thinking an expanded bar prints", () => {
     const long = Array.from({ length: 45 }, (_, i) => `line ${i}`).join("\n");
     const wide = "x".repeat(400);
