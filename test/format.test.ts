@@ -285,6 +285,16 @@ describe("fold summary", () => {
     expect(rows[3]!.meta).toBe("120ms");
   });
 
+  test("two running tools keep their own meta and newest-first order", () => {
+    const rows = formatActionRows(view({
+      running: [{ name: "bash", label: "npm test" }, { name: "grep", label: "TODO" }],
+    }), style);
+    expect(rows).toHaveLength(2);
+    expect(rows.map((row) => row.meta)).toEqual(["running…", "running…"]);
+    expect(rows[0]!.label).toContain("TODO");
+    expect(rows[1]!.label).toContain("npm test");
+  });
+
   test("a running row has nothing to open", () => {
     const rows = formatActionRows(view({ running: [{ name: "bash", label: "npm test" }] }), style);
     expect(rows).toHaveLength(1);
@@ -335,6 +345,24 @@ describe("fold summary", () => {
     expect(output).not.toContain("evil.example");
     expect(output).toContain("plan red");
     expect(output).toContain("click");
+  });
+
+  test("forty failed calls keep independent rows and tones", () => {
+    const calls = Array.from({ length: 40 }, (_, i) => ({
+      name: "bash", label: `cmd ${i}`, error: true, ms: i,
+    }));
+    const rows = formatActionRows(view({ calls }), style);
+    expect(rows).toHaveLength(40);
+    expect(rows.every((row) => row.meta === "failed")).toBe(true);
+    expect(new Set(rows.map((row) => row.label)).size).toBe(40);
+  });
+
+  test("the README ledger example stays reachable and spaced like the renderer", () => {
+    const readme = readFileSync(new URL("../README.md", import.meta.url), "utf8");
+    expect(readme).not.toContain("1.1s");
+    expect(readme).toContain("1s ▸");
+    expect(readme).toContain("120ms ▸");
+    expect(readme).toContain("bullet and the status");
   });
 
   test("a failed call flips the bullet tone", () => {

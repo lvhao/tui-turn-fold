@@ -29,6 +29,13 @@ describe("layout row", () => {
     expect(plain(line)).toBe(`${"Read a.ts"}${" ".repeat(40 - 10 - 5 - 1 - 1)} 120ms ▸`);
   });
 
+  test("shows the full meta exactly when the width budget allows it", () => {
+    // "failed" is 6 cells, no arrow: the threshold is width > 6 + 4.
+    expect(plain(layoutRow("Bash(x)", tone("failed"), undefined, 11))).toContain("failed");
+    expect(plain(layoutRow("Bash(x)", tone("failed"), undefined, 10))).not.toContain("failed");
+    expect(plain(layoutRow("Bash(x)", tone("failed"), undefined, 10))).toContain("✗");
+  });
+
   test("degrades failed, running and interrupted to one-cell symbols when narrow", () => {
     const failed = layoutRow("Bash(npm test)", tone("failed"), "▸", 8);
     const running = layoutRow("Bash(npm test)", tone("running…"), "▸", 8);
