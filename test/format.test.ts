@@ -245,14 +245,12 @@ describe("fold summary", () => {
 
   test("lists one row per action, with detail held back for the second click", () => {
     const v = view({ calls: [{ name: "read", label: "a.ts", result: "one\ntwo\nthree" }], thoughts: ["plan"] });
-    const lines = formatExpandedLines(v, style);
     const rows = formatActionRows(v, style);
     expect(rows).toHaveLength(2);
-    expect(rows.map((row) => row.label)).toEqual([lines[0]!, lines[lines.length - 1]!]);
-    expect(rows[0].detail.length).toBeGreaterThan(0);
-    expect(rows[0].detail.join("\n")).toContain("three");
-    expect(rows[1].label).toContain("plan");
-    expect(rows[1].detail.join("\n")).toContain("plan");
+    expect(rows[0]!.detail.length).toBeGreaterThan(0);
+    expect(rows[0]!.detail.join("\n")).toContain("three");
+    expect(rows[1]!.label).toContain("plan");
+    expect(rows[1]!.detail).toEqual([]);
   });
 
   test("the action ledger carries duration, failure and running state", () => {
@@ -270,9 +268,45 @@ describe("fold summary", () => {
     expect(rows[3]!.meta).toBe("120ms");
   });
 
-  test("thinking keeps its own rail in the expanded ledger", () => {
-    const rows = formatActionRows(view({ thoughts: ["plan"] }), style);
+  test("a running row has nothing to open", () => {
+    const rows = formatActionRows(view({ running: [{ name: "bash", label: "npm test" }] }), style);
+    expect(rows).toHaveLength(1);
+    expect(rows[0]!.meta).toBe("running…");
+    expect(rows[0]!.detail).toEqual([]);
+  });
+
+  test("an interrupted call keeps its result and says interrupted", () => {
+    const rows = formatActionRows(view({
+      calls: [{
+        name: "bash", label: "sleep 30", interrupted: true, ms: 29000,
+        result: { content: [{ type: "text", text: "partial output" }] },
+      }],
+    }), style);
+    expect(rows[0]!.meta).toBe("interrupted");
+    expect(rows[0]!.detail.join("\n")).toContain("partial output");
+    expect(rows[0]!.detail.join("\n")).not.toContain("failed");
+  });
+
+  test("an interrupted call does not count as failed on the bar", () => {
+    const line = formatTurnLine(view({
+      id: "t1", settled: true, durationMs: 30000,
+      calls: [{ name: "bash", label: "sleep 30", interrupted: true, ms: 29000, folded: true }],
+    }), style);
+    expect(line).toContain("Ran sleep 30");
+    expect(line).not.toContain("failed");
+  });
+
+  test("thinking keeps its own rail on every line", () => {
+    const rows = formatActionRows(view({ thoughts: ["plan\nstep two\n\nstep four"] }), style);
+    expect(rows).toHaveLength(1);
     expect(rows[0]!.label).toBe("  │ plan");
+    expect(rows[0]!.detail).toEqual(["  │ step two", "", "  │ step four"]);
+  });
+
+  test("a single-line thought has nothing to open", () => {
+    const rows = formatActionRows(view({ thoughts: ["only line"] }), style);
+    expect(rows[0]!.label).toBe("  │ only line");
+    expect(rows[0]!.detail).toEqual([]);
   });
 
   test("a failed call flips the bullet tone", () => {
@@ -280,6 +314,33 @@ describe("fold summary", () => {
     const colored: Style = { ...style, fg: (color, text) => { tone.push(color); return text; } };
     formatActionRows(view({ calls: [{ name: "read", label: "a.ts", error: true }] }), colored);
     expect(tone).toContain("error");
+  });
+
+  test("an interrupted call flips the bullet tone", () => {
+    const tone: string[] = [];
+    const colored: Style = { ...style, fg: (color, text) => { tone.push(color); return text; } };
+    formatActionRows(view({ calls: [{ name: "bash", label: "sleep 30", interrupted: true, ms: 29000 }] }), colored);
+    expect(tone).toContain("error");
+  });
+
+  test("a failed call with a result keeps the error detail without the failed label", () => {
+    const rows = formatActionRows(view({
+      calls: [{
+        name: "bash", label: "npm test", error: true, ms: 900,
+        result: { content: [{ type: "text", text: "boom" }] },
+      }],
+    }), style);
+    expect(rows[0]!.meta).toBe("failed");
+    expect(rows[0]!.detail[0]).toBe(`  ${R}boom`);
+    expect(rows[0]!.detail.join("\n")).not.toContain("failed");
+  });
+
+  test("a failed call without a result does not repeat `failed in`", () => {
+    const rows = formatActionRows(view({
+      calls: [{ name: "bash", label: "npm test", error: true, ms: 900, preview: "boom" }],
+    }), style);
+    expect(rows[0]!.meta).toBe("failed");
+    expect(rows[0]!.detail).toEqual([`  ${R}boom`]);
   });
 
   test("caps the thinking an expanded bar prints", () => {

@@ -18,15 +18,15 @@ Expanded bar (`ctrl+o` opens a ledger: one row per action, duration or failure o
 
 ```text
 ✻ Cogitated for 12s · Read session.ts · done 1:42 PM ▾
-  ⏺ Search(turn-fold-summary)               1.1s   ▸
-  ⏺ Read(src/session.ts)                    120ms  ▸
-  │ Let me check how the session state machine…    ▸
+  ⏺ Search(turn-fold-summary)                1s ▸
+  ⏺ Read(src/session.ts)                  120ms ▸
+  │ Let me check how the session state machine… ▸
 ```
 
-Thoughts sit on a quiet `│` rail, so they never read as tool calls. Failures flip the bullet and label to the error tone (`failed`). With the read detail opened:
+Thoughts sit on a quiet `│` rail, so they never read as tool calls. Failures flip the bullet and the status to the error tone (`failed`); interrupted calls read `interrupted`. With the read detail opened:
 
 ```text
-  ⏺ Read(src/session.ts)                    120ms  ▾
+  ⏺ Read(src/session.ts)                  120ms ▾
     ⎿  Read 587 lines
        12: import { TurnFoldSession } from "./session.ts";
 ```
@@ -42,7 +42,7 @@ Thoughts sit on a quiet `│` rail, so they never read as tool calls. Failures f
 
 ## Behavior
 
-Exploration tools (`read`, `grep`, `find`, `ls`) and `bash` leave no rows of their own: the bar is their only trace during the turn, and it expands into a one-line-per-action ledger with the newest step first. Each row carries its duration (or `failed`/`running…`), and a shell command no longer repeats the current directory. Clicking the bar or `ctrl+o` opens that list; clicking an action row's `▸` opens that action's real result or thinking, and `▾` closes it. Edits and writes keep compact rows with their diff, and unknown tools keep their own renderer. Folding is always on — the extension registers no slash command. Sessions that recorded a `compact` config still render compact; old `off` configs fall back to `smart`.
+Exploration tools (`read`, `grep`, `find`, `ls`) and `bash` leave no rows of their own: the bar is their only trace during the turn, and it expands into a one-line-per-action ledger with the newest step first. Each row carries its duration (or `failed`/`interrupted`/`running…`), and a shell command no longer repeats the current directory. Clicking the bar or `ctrl+o` opens that list; clicking an action row's `▸` opens that action's real result or thinking, and `▾` closes it. Edits and writes keep compact rows with their diff, and unknown tools keep their own renderer. Folding is always on — the extension registers no slash command. Sessions that recorded a `compact` config still render compact; old `off` configs fall back to `smart`.
 
 ## Install
 

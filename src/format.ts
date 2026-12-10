@@ -301,7 +301,7 @@ export function formatTurnLine(view: SegmentView, style: Style): string | undefi
 }
 
 function expandedCallRows(c: Call, done: boolean, style: Style, cwd: string): string[] {
-  const out = [`  ${formatToolCall(c.name, c.label, cwd, style, Boolean(c.error))}`];
+  const out = [`  ${formatToolCall(c.name, c.label, cwd, style, Boolean(c.error || c.interrupted))}`];
   if (!done) {
     out.push(`  ${foldPrefix(style)}${style.fg("dim", "running…")}`);
   } else if (c.result !== undefined) {
@@ -312,8 +312,12 @@ function expandedCallRows(c: Call, done: boolean, style: Style, cwd: string): st
     for (const r of rows) out.push(`  ${r}`);
   } else {
     const ms = typeof c.ms === "number" ? ` in ${formatDuration(c.ms)}` : "";
-    const detail = c.error ? `${c.preview || "failed"}${ms}` : `${c.preview || "done"}${ms}`;
-    out.push(`  ${foldPrefix(style)}${style.fg(c.error ? "error" : "dim", detail)}`);
+    if (c.error) {
+      // The meta column already says `failed`; detail only repeats the preview when there is one.
+      if (c.preview) out.push(`  ${foldPrefix(style)}${style.fg("error", c.preview)}`);
+    } else {
+      out.push(`  ${foldPrefix(style)}${style.fg("dim", `${c.preview || "done"}${ms}`)}`);
+    }
   }
   return out;
 }
@@ -366,20 +370,19 @@ export function formatActionRows(view: SegmentView, style: Style, cwd = ""): Act
   return memo(actionMemo, view, [...viewDeps(view, style), cwd], () => {
     const thoughtBlock = (thought: string): ActionRow => {
       const raw = thought.split(/\r?\n/);
-      const detail = raw.slice(0, MAX_THOUGHT_LINES).map((line) => {
+      const clipThought = (text: string): string =>
+        text.length > MAX_THOUGHT_CHARS ? `${text.slice(0, MAX_THOUGHT_CHARS - 1)}…` : text;
+      const head = clipThought(raw[0]?.trimEnd() ?? "");
+      // The label already shows the first line; detail starts at the second and keeps the rail.
+      const detail = raw.slice(1, MAX_THOUGHT_LINES).map((line) => {
         const text = line.trimEnd();
-        if (!text) return "";
-        const clipped = text.length > MAX_THOUGHT_CHARS ? `${text.slice(0, MAX_THOUGHT_CHARS - 1)}…` : text;
-        return `  ${style.fg("dim", style.italic(clipped))}`;
+        return text ? `  ${style.fg("dim", `│ ${style.italic(clipThought(text))}`)}` : "";
       });
       if (raw.length > MAX_THOUGHT_LINES) {
-        detail.push(`  ${style.fg("dim", `… +${raw.length - MAX_THOUGHT_LINES} lines`)}`);
+        detail.push(`  ${style.fg("dim", `│ … +${raw.length - MAX_THOUGHT_LINES} lines`)}`);
       }
-      const head = (raw[0] ?? "").trimEnd();
-      const label = head ? `${head.slice(0, MAX_THOUGHT_CHARS - 1)}${head.length > MAX_THOUGHT_CHARS ? "…" : ""}` : "Thought";
       // Thinking is not a tool call: a quiet rail keeps it distinct in the ledger.
-      return { label: `  ${style.fg("dim", `│ ${style.italic(label)}`)}`, detail };
-
+      return { label: `  ${style.fg("dim", `│ ${style.italic(head || "Thought")}`)}`, detail };
     };
     const thoughtRows = view.thoughts.slice(-MAX_THOUGHTS).map(thoughtBlock);
     if (view.thoughts.length > MAX_THOUGHTS) {
@@ -392,12 +395,15 @@ export function formatActionRows(view: SegmentView, style: Style, cwd = ""): Act
       const lines = expandedCallRows(c, done, style, cwd);
       const meta = !done
         ? style.fg("dim", "running…")
-        : c.error
-          ? style.fg("error", "failed")
-          : typeof c.ms === "number"
-            ? style.fg("dim", formatDuration(c.ms))
-            : undefined;
-      return { label: lines[0], meta, detail: lines.slice(1) };
+        : c.interrupted
+          ? style.fg("error", "interrupted")
+          : c.error
+            ? style.fg("error", "failed")
+            : typeof c.ms === "number"
+              ? style.fg("dim", formatDuration(c.ms))
+              : undefined;
+      // A running row has nothing to open: its state already sits in the meta column.
+      return { label: lines[0], meta, detail: done ? lines.slice(1) : [] };
     };
     const callRows = view.calls.filter(isFolded).map((c) => callRow(c, true));
     const runningRows = view.running.filter(isFolded).map((c) => callRow(c, false));
