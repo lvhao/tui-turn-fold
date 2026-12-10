@@ -385,6 +385,11 @@ export function layoutRow(text: string, meta: string | undefined, arrow: string 
 }
 
 export interface ActionRow {
+  /**
+   * Stable identity for the interaction state: a tool call id, or a thought's index in the
+   * turn. Row positions move as calls stream in, so detail must never key off position.
+   */
+  key: string;
   /** One line per action; the right-hand arrow opens its detail. */
   label: string;
   /** Scan column: how long the action took, or why it could not finish. */
@@ -402,8 +407,8 @@ const callDetailMemo = new WeakMap<object, Memo<string[]>>();
  * A row whose detail is built on first read. Keeping the getter means callers still see an
  * array, while a collapsed ledger never pays for tool output nobody asked to see.
  */
-function actionRow(label: string, meta: string | undefined, build?: () => string[], cache = true): ActionRow {
-  const row = { label, meta, hasDetail: build !== undefined } as ActionRow;
+function actionRow(key: string, label: string, meta: string | undefined, build?: () => string[], cache = true): ActionRow {
+  const row = { key, label, meta, hasDetail: build !== undefined } as ActionRow;
   let cached: string[] | undefined;
   Object.defineProperty(row, "detail", {
     enumerable: true,
@@ -447,6 +452,7 @@ export function formatActionRows(view: SegmentView, style: Style, cwd = ""): Act
       const index = start + offset;
       // Thinking is not a tool call: a quiet rail keeps it distinct in the ledger.
       return actionRow(
+        `thought:${index}`,
         `  ${style.fg("dim", `│ ${style.italic(thoughtHead(thoughts[index] ?? ""))}`)}`,
         undefined,
         (thoughts[index] ?? "").includes("\n") ? () => thoughtDetail(thoughts, index, style) : undefined,
@@ -455,9 +461,9 @@ export function formatActionRows(view: SegmentView, style: Style, cwd = ""): Act
       );
     });
     if (thoughts.length > MAX_THOUGHTS) {
-      thoughtRows.unshift(actionRow(`  ${style.fg("dim", `│ … +${thoughts.length - MAX_THOUGHTS} earlier thoughts`)}`, undefined));
+      thoughtRows.unshift(actionRow("thought:earlier", `  ${style.fg("dim", `│ … +${thoughts.length - MAX_THOUGHTS} earlier thoughts`)}`, undefined));
     }
-    const callRow = (c: Call, done: boolean): ActionRow => {
+    const callRow = (c: Call, done: boolean, fallback: string): ActionRow => {
       const label = `  ${formatToolCall(c.name, c.label, cwd, style, Boolean(c.error || c.interrupted))}`;
       const meta = !done
         ? style.fg("dim", "running…")
@@ -470,10 +476,13 @@ export function formatActionRows(view: SegmentView, style: Style, cwd = ""): Act
               : undefined;
       // A running row has nothing to open: its state already sits in the meta column.
       const openable = done && (c.result !== undefined || !c.error || Boolean(c.preview));
-      return actionRow(label, meta, openable ? () => callDetail(c, style, cwd) : undefined);
+      // Every live and persisted call carries its tool call id; only hand-built or pre-v3
+      // calls fall back to their position, which is safe because those views are immutable.
+      const key = c.id ? `call:${c.id}` : fallback;
+      return actionRow(key, label, meta, openable ? () => callDetail(c, style, cwd) : undefined);
     };
-    const callRows = view.calls.filter(isFolded).map((c) => callRow(c, true));
-    const runningRows = view.running.filter(isFolded).map((c) => callRow(c, false));
+    const callRows = view.calls.filter(isFolded).map((c, index) => callRow(c, true, `call#${index}`));
+    const runningRows = view.running.filter(isFolded).map((c, index) => callRow(c, false, `running#${index}`));
     // Newest first: the latest step sits at the top, so a live turn needs no scroll.
     const newestFirst = (groups: ActionRow[]): ActionRow[] => groups.slice().reverse();
     if (runningRows.length) return [...newestFirst(runningRows), ...newestFirst(callRows), ...newestFirst(thoughtRows)];
