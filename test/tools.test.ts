@@ -119,5 +119,7 @@ describe("tool catalog", () => {
     expect(shortPath("/other/a.ts", "/repo")).toBe("/other/a.ts");
     expect(shortLabel("read", "/repo/src/a.ts", "/repo")).toBe("src/a.ts");
     expect(shortLabel("bash", "/repo/src/a.ts", "/repo")).toBe("/repo/src/a.ts");
+    expect(shortLabel("bash", "cd /repo && npm test", "/repo")).toBe("npm test");
+    expect(shortLabel("bash", "cd /other && npm test", "/repo")).toBe("cd /other && npm test");
   });
 });

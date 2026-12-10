@@ -49,7 +49,7 @@ const needsPayload = (v: SegmentView): boolean =>
 /** The persisted slice of a view: ids and previews, never thinking text or tool output. */
 const persistedView = (v: SegmentView) => ({
   // Tool arguments and results stay in the session messages; the entry only keeps the ids and previews.
-  calls: v.calls.map(({ name, label, ms, error, preview, folded, id }) => ({ name, label, ms, error, preview, folded, id })),
+  calls: v.calls.map(({ name, label, ms, error, interrupted, preview, folded, id }) => ({ name, label, ms, error, interrupted, preview, folded, id })),
   thinkingMs: v.thinkingMs, durationMs: v.durationMs,
 });
 
@@ -419,7 +419,7 @@ export class TurnFoldSession {
     for (const [id, tool] of turn.running) {
       turn.calls.push({
         id, name: tool.name, label: tool.label, args: tool.args, ms: Math.max(0, endedAt - tool.startedAt),
-        error: false, preview: "interrupted", folded: tool.folded,
+        error: false, interrupted: true, preview: "interrupted", folded: tool.folded,
       });
     }
     turn.running.clear();

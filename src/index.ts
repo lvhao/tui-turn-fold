@@ -1,7 +1,7 @@
 import { type ExtensionAPI, type ExtensionContext, type ToolRenderers } from "@earendil-works/pi-coding-agent";
 import { sliceByColumn, truncateToWidth, visibleWidth, type Component, type TuiMouseEvent } from "@earendil-works/pi-tui";
 import {
-  callLabel, formatActionRows, formatDuration, formatToolCall, formatToolResult, formatTurnLine,
+  callLabel, formatActionRows, formatDuration, formatToolCall, formatToolResult, formatTurnLine, layoutRow,
   isFolded, isKnownTool, presentVerbFor, shouldSummarize, startsBlock,
   type FoldMode, type SegmentView,
 } from "./format.ts";
@@ -64,18 +64,15 @@ const expandable = (v?: SegmentView): v is SegmentView =>
  * Each row carries its own click target: clicking the header opens the fold, clicking an
  * action row opens that action's detail. The right-hand arrow is the affordance.
  */
-function clickableRows(getRows: () => { text: string; arrow?: string; onClick?: () => void }[]): Component {
+function clickableRows(getRows: () => { text: string; meta?: string; arrow?: string; onClick?: () => void }[]): Component {
   let cache: { width: number; key: string; lines: string[] } | undefined;
   return {
     render(width: number): string[] {
       const rows = getRows();
-      const key = rows.map((r) => `${r.text}\u0000${r.arrow ?? ""}`).join("\u0001");
+      const key = rows.map((r) => `${r.text}\u0000${r.meta ?? ""}\u0000${r.arrow ?? ""}`).join("\u0001");
       if (cache && cache.width === width && cache.key === key) return cache.lines;
-      const rendered = rows.map(({ text, arrow }) => {
-        const base = truncateToWidth(text, width, "…");
-        const room = arrow ? width - visibleWidth(base) : 0;
-        return room >= 2 ? `${base}${" ".repeat(room - 1)}${arrow}` : base;
-      });
+      // layoutRow owns the width budget so the fold rows and the tests share one invariant.
+      const rendered = rows.map(({ text, meta, arrow }) => layoutRow(text, meta, arrow, width));
       cache = { width, key, lines: rendered };
       return rendered;
     },
@@ -101,12 +98,12 @@ function foldEntry(o: {
   let open = o.expanded || o.expandedIds.has(o.key);
   const detailIds = new Set<number>();
   const can = (v?: SegmentView): v is SegmentView => Boolean(v && (!o.togglable || expandable(v)));
-  const buildRows = (): { text: string; arrow?: string; onClick?: () => void }[] => {
+  const buildRows = (): { text: string; meta?: string; arrow?: string; onClick?: () => void }[] => {
     const view = o.resolve(o.id);
     if (!view || (o.visible && !o.visible(view))) return [];
     const ok = can(view);
     const first = o.head(view, ok && open, ok);
-    const rows: { text: string; arrow?: string; onClick?: () => void }[] = [];
+    const rows: { text: string; meta?: string; arrow?: string; onClick?: () => void }[] = [];
     if (first) {
       rows.push({
         text: first,
@@ -122,6 +119,7 @@ function foldEntry(o: {
       const detailOpen = detailIds.has(index);
       rows.push({
         text: action.label,
+        meta: action.meta,
         arrow: action.detail.length ? (detailOpen ? "▾" : "▸") : undefined,
         onClick: () => {
           if (!action.detail.length) return;

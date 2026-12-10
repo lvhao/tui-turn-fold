@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { formatExpandedLines, formatTurnLine, pastVerbFor, type Style } from "../src/format.ts";
+import { formatActionRows, formatTurnLine, pastVerbFor, type Style } from "../src/format.ts";
 import { TurnFoldSession } from "../src/session.ts";
 import type { FoldMode } from "../src/format.ts";
 
@@ -158,7 +158,7 @@ describe("turn fold session", () => {
     h.session.settle(false);
 
     const view = h.session.resolve(h.of("turn-fold-final")[0].data.id)!;
-    const lines = formatExpandedLines(view, style, "/repo");
+    const lines = formatActionRows(view, style, "/repo").flatMap((row) => [row.label, ...row.detail]);
     expect(lines.some((line) => line.includes("Read 2 lines"))).toBe(true);
     expect(lines.some((line) => line.includes("line2"))).toBe(true);
   });
@@ -212,7 +212,7 @@ describe("turn fold session", () => {
     expect(view.thoughts).toEqual(["look"]);
     expect(view.calls[0].args).toMatchObject({ path: "/repo/src/a.ts" });
     expect(view.calls[0].result).toMatchObject({ toolCallId: "t1" });
-    expect(formatExpandedLines(view, style, "/repo").some((line) => line.includes("line2"))).toBe(true);
+    expect(formatActionRows(view, style, "/repo").flatMap((row) => [row.label, ...row.detail]).some((line) => line.includes("line2"))).toBe(true);
   });
 
   test("a final indexed after its messages still rehydrates from them", () => {

@@ -1,10 +1,11 @@
 /**
  * Tool catalog and pure memoized formatters for tui-turn-fold.
  */
+import { stripTerminalSequences, truncateToWidth, visibleWidth } from "@earendil-works/pi-tui";
 export type FoldMode = "smart" | "compact" | "off";
 export type Kind = "edit" | "search" | "read" | "list" | "mcp" | "agent" | "other" | "bash";
 export type RunningTool = { name: string; label: string; folded?: boolean };
-export type Call = RunningTool & { id?: string; ms?: number; error?: boolean; preview?: string; args?: any; result?: any };
+export type Call = RunningTool & { id?: string; ms?: number; error?: boolean; interrupted?: boolean; preview?: string; args?: any; result?: any };
 export type TurnStats = { updated: number; commands: number; read: number; searches: number; listed: number; failed: number };
 export type SegmentView = {
   /** Turn id: seeds the past/present verb and keeps the bar stable across reloads. */
@@ -66,7 +67,8 @@ const KIND_META: Record<Kind, [string, string, string, (keyof TurnStats)?]> = {
   mcp: ["Calling", "", ""], other: ["Calling", "calling", "called"],
 };
 const CAT_ORDER: [Kind, string, string?][] = [["edit", "file"], ["search", "pattern"], ["read", "file"], ["list", "directory", "directories"]];
-const ANSI = new RegExp("\\x1b\\[[0-9;?]*[ -/]*[@-~]", "g");
+// CSI colors/cursor moves plus OSC 8 hyperlinks, so model text cannot drive the terminal.
+const ANSI = /\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)/g;
 const PAD = "     ";
 /** Claude Code's result marker, indented under a `⏺` row. */
 const foldPrefix = (s: Style): string => `  ${s.fg("dim", "⎿ \u00a0")}`;
@@ -83,9 +85,18 @@ export const shouldSummarize = (name: string, mode: FoldMode): boolean =>
   mode === "compact" || (mode === "smart" && (isReadOnlyTool(name) || kindOf(name) === "bash"));
 export const cleanLine = (text: string): string => text.replace(ANSI, "").replace(/[\r\n\t]+/g, " ").trim();
 export const shortPath = (path: string, cwd: string): string => (path && cwd && path.startsWith(`${cwd}/`) ? path.slice(cwd.length + 1) : path);
+const CD_PREFIX = /^cd\s+(?:"([^"]+)"|'([^']+)'|(\S+))\s*&&\s*/;
+/** A shell label leads with its command, not with the cwd the session already shows. */
+const shellLabel = (label: string, cwd: string): string => {
+  const cd = CD_PREFIX.exec(label);
+  if (!cd) return label;
+  const dir = cd[1] ?? cd[2] ?? cd[3];
+  return dir === cwd || dir === `${cwd}/` ? label.slice(cd[0].length) : label;
+};
 export const shortLabel = (name: string, label: string, cwd: string): string => {
   const k = kindOf(name);
-  return k === "read" || k === "edit" || k === "list" ? shortPath(label, cwd) : label;
+  if (k === "read" || k === "edit" || k === "list") return shortPath(label, cwd);
+  return k === "bash" ? shellLabel(label, cwd) : label;
 };
 export const mcpLabel = (name: string): string => {
   const p = name.split("__").filter(Boolean);
@@ -222,7 +233,6 @@ export function summaryParts(view: SegmentView, live: boolean, style: Style): st
 }
 
 type Memo<R> = { d: unknown[]; out: R };
-const expandedMemo = new WeakMap<SegmentView, Memo<string[]>>();
 const resultMemo = new WeakMap<object, Memo<string[]>>();
 
 function memo<K extends object, R>(cache: WeakMap<K, Memo<R>>, key: K, d: unknown[], fn: () => R): R {
@@ -242,9 +252,9 @@ const viewDeps = (v: SegmentView, s: Style): unknown[] => [
   v.running, v.running.length, v.running.at(-1),
 ];
 
-export const formatToolCall = (name: string, label: string, cwd: string, style: Style): string => {
+export const formatToolCall = (name: string, label: string, cwd: string, style: Style, failed = false): string => {
   const short = shortLabel(name, label, cwd);
-  return `${style.fg("success", BULLET)} ${style.bold(displayName(name))}${short ? `(${short})` : ""}`;
+  return `${style.fg(failed ? "error" : "success", BULLET)} ${style.bold(displayName(name))}${short ? `(${short})` : ""}`;
 };
 
 const DOT = " · ";
@@ -292,7 +302,7 @@ export function formatTurnLine(view: SegmentView, style: Style): string | undefi
 }
 
 function expandedCallRows(c: Call, done: boolean, style: Style, cwd: string): string[] {
-  const out = [`  ${formatToolCall(c.name, c.label, "", style)}`];
+  const out = [`  ${formatToolCall(c.name, c.label, cwd, style, Boolean(c.error || c.interrupted))}`];
   if (!done) {
     out.push(`  ${foldPrefix(style)}${style.fg("dim", "running…")}`);
   } else if (c.result !== undefined) {
@@ -303,48 +313,51 @@ function expandedCallRows(c: Call, done: boolean, style: Style, cwd: string): st
     for (const r of rows) out.push(`  ${r}`);
   } else {
     const ms = typeof c.ms === "number" ? ` in ${formatDuration(c.ms)}` : "";
-    const detail = c.error ? `${c.preview || "failed"}${ms}` : `${c.preview || "done"}${ms}`;
-    out.push(`  ${foldPrefix(style)}${style.fg(c.error ? "error" : "dim", detail)}`);
+    if (c.error) {
+      // The meta column already says `failed`; detail only repeats the preview when there is one.
+      if (c.preview) out.push(`  ${foldPrefix(style)}${style.fg("error", c.preview)}`);
+    } else {
+      out.push(`  ${foldPrefix(style)}${style.fg("dim", `${c.preview || "done"}${ms}`)}`);
+    }
   }
   return out;
 }
 
-export function formatExpandedLines(view: SegmentView, style: Style, cwd = ""): string[] {
-  return memo(expandedMemo, view, [...viewDeps(view, style), cwd], () => {
-    // Thinking can be long: keep the newest blocks, bound each block's height, and clip
-    // pathological single lines the same way diff rows are clipped.
-    const thoughtBlock = (thought: string): string[] => {
-      const raw = thought.split(/\r?\n/);
-      const rows = raw.slice(0, MAX_THOUGHT_LINES).map((line) => {
-        const text = line.trimEnd();
-        if (!text) return "";
-        const clipped = text.length > MAX_THOUGHT_CHARS ? `${text.slice(0, MAX_THOUGHT_CHARS - 1)}…` : text;
-        return `  ${style.fg("dim", style.italic(clipped))}`;
-      });
-      if (raw.length > MAX_THOUGHT_LINES) {
-        rows.push(`  ${style.fg("dim", `… +${raw.length - MAX_THOUGHT_LINES} lines`)}`);
-      }
-      return rows;
-    };
-    const thoughtRows = view.thoughts.slice(-MAX_THOUGHTS).map(thoughtBlock);
-    if (view.thoughts.length > MAX_THOUGHTS) {
-      thoughtRows.unshift([`  ${style.fg("dim", `… +${view.thoughts.length - MAX_THOUGHTS} earlier thoughts`)}`]);
-    }
-    const callRows = view.calls.filter(isFolded).map((c) => expandedCallRows(c, true, style, cwd));
-    const runningRows = view.running.filter(isFolded).map((c) => expandedCallRows(c, false, style, cwd));
-    // Newest first: the latest step sits at the top of an open fold, so a live turn never
-    // needs a scroll to show what it is thinking or doing right now. Each thought and each
-    // call keeps its own internal order; only the blocks are reversed.
-    const newestFirst = (groups: string[][]): string[] => groups.slice().reverse().flat();
-    if (runningRows.length) return [...newestFirst(runningRows), ...newestFirst(callRows), ...newestFirst(thoughtRows)];
-    if (view.thinkingActive) return [...newestFirst(thoughtRows), ...newestFirst(callRows), ...newestFirst(runningRows)];
-    return [...newestFirst(callRows), ...newestFirst(thoughtRows), ...newestFirst(runningRows)];
-  });
+/**
+ * Compose one ledger row: the label on the left, an optional scan column and arrow at the right.
+ * The result is exactly `width` visible columns; narrow widths drop the arrow or degrade the
+ * scan column to a one-cell state symbol instead of pushing the label out of the row.
+ */
+export function layoutRow(text: string, meta: string | undefined, arrow: string | undefined, width: number): string {
+  const w = Math.max(1, width);
+  const arrowText = w > 1 ? arrow ?? "" : "";
+  const arrowW = visibleWidth(arrowText);
+  let scan = meta;
+  let scanW = meta ? visibleWidth(meta) : 0;
+  // Keep the full scan column only when the label still gets a readable share of the row.
+  let showScan = Boolean(meta && w > scanW + arrowW + 4);
+  const state = meta ? stripTerminalSequences(meta) : "";
+  const symbol = state === "failed" ? "✗" : state === "running…" ? "…" : state === "interrupted" ? "∅" : "";
+  if (!showScan && symbol) {
+    const sgr = meta!.match(/^(\u001b\[[0-9;]*m)/)?.[1] ?? "";
+    scan = `${sgr}${symbol}${sgr ? "\u001b[0m" : ""}`;
+    scanW = 1;
+    // One cell for the symbol, one gap before the arrow, one column for the label.
+    showScan = w - scanW - (arrowText ? 1 : 0) - arrowW >= 1;
+  }
+  if (!showScan) { scan = ""; scanW = 0; }
+  // The scan column and the arrow are separated by exactly one cell, like the README example.
+  const gap = showScan && arrowText ? 1 : 0;
+  const base = truncateToWidth(text, Math.max(1, w - scanW - gap - arrowW), "…");
+  const pad = Math.max(0, w - visibleWidth(base) - scanW - gap - arrowW);
+  return `${base}${" ".repeat(pad)}${scan}${" ".repeat(gap)}${arrowText}`;
 }
 
 export interface ActionRow {
   /** One line per action; the right-hand arrow opens its detail. */
   label: string;
+  /** Scan column: how long the action took, or why it could not finish. */
+  meta?: string;
   detail: string[];
 }
 
@@ -355,29 +368,40 @@ export function formatActionRows(view: SegmentView, style: Style, cwd = ""): Act
   return memo(actionMemo, view, [...viewDeps(view, style), cwd], () => {
     const thoughtBlock = (thought: string): ActionRow => {
       const raw = thought.split(/\r?\n/);
-      const detail = raw.slice(0, MAX_THOUGHT_LINES).map((line) => {
-        const text = line.trimEnd();
-        if (!text) return "";
-        const clipped = text.length > MAX_THOUGHT_CHARS ? `${text.slice(0, MAX_THOUGHT_CHARS - 1)}…` : text;
-        return `  ${style.fg("dim", style.italic(clipped))}`;
+      const clipThought = (text: string): string =>
+        text.length > MAX_THOUGHT_CHARS ? `${text.slice(0, MAX_THOUGHT_CHARS - 1)}…` : text;
+      const head = clipThought(cleanLine(raw[0] ?? ""));
+      // The label already shows the first line; detail starts at the second and keeps the rail.
+      const detail = raw.slice(1, MAX_THOUGHT_LINES).map((line) => {
+        const text = cleanLine(line);
+        return text ? `  ${style.fg("dim", `│ ${style.italic(clipThought(text))}`)}` : "";
       });
       if (raw.length > MAX_THOUGHT_LINES) {
-        detail.push(`  ${style.fg("dim", `… +${raw.length - MAX_THOUGHT_LINES} lines`)}`);
+        detail.push(`  ${style.fg("dim", `│ … +${raw.length - MAX_THOUGHT_LINES} lines`)}`);
       }
-      const head = (raw[0] ?? "").trimEnd();
-      const label = head ? `${head.slice(0, MAX_THOUGHT_CHARS - 1)}${head.length > MAX_THOUGHT_CHARS ? "…" : ""}` : "Thought";
-      return { label: `  ${style.fg("dim", style.italic(label))}`, detail };
+      // Thinking is not a tool call: a quiet rail keeps it distinct in the ledger.
+      return { label: `  ${style.fg("dim", `│ ${style.italic(head || "Thought")}`)}`, detail };
     };
     const thoughtRows = view.thoughts.slice(-MAX_THOUGHTS).map(thoughtBlock);
     if (view.thoughts.length > MAX_THOUGHTS) {
       thoughtRows.unshift({
-        label: `  ${style.fg("dim", `… +${view.thoughts.length - MAX_THOUGHTS} earlier thoughts`)}`,
+        label: `  ${style.fg("dim", `│ … +${view.thoughts.length - MAX_THOUGHTS} earlier thoughts`)}`,
         detail: [],
       });
     }
     const callRow = (c: Call, done: boolean): ActionRow => {
       const lines = expandedCallRows(c, done, style, cwd);
-      return { label: lines[0], detail: lines.slice(1) };
+      const meta = !done
+        ? style.fg("dim", "running…")
+        : c.interrupted
+          ? style.fg("error", "interrupted")
+          : c.error
+            ? style.fg("error", "failed")
+            : typeof c.ms === "number"
+              ? style.fg("dim", formatDuration(c.ms))
+              : undefined;
+      // A running row has nothing to open: its state already sits in the meta column.
+      return { label: lines[0], meta, detail: done ? lines.slice(1) : [] };
     };
     const callRows = view.calls.filter(isFolded).map((c) => callRow(c, true));
     const runningRows = view.running.filter(isFolded).map((c) => callRow(c, false));

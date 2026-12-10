@@ -8,7 +8,7 @@
  *   tool     - compact tool result rows for a large diff
  */
 import { TurnFoldSession } from "../src/session.ts";
-import { formatExpandedLines, formatToolResult, formatTurnLine, type Style } from "../src/format.ts";
+import { formatActionRows, formatToolResult, formatTurnLine, type Style } from "../src/format.ts";
 
 const style: Style = {
   fg: (_c, t) => t,
@@ -89,7 +89,7 @@ const view = {
 bench("frame bar+expand ×3", 2000, () => {
   for (let i = 0; i < 3; i++) {
     formatTurnLine(view as any, style);
-    formatExpandedLines(view as any, style);
+    formatActionRows(view as any, style);
   }
 });
 
