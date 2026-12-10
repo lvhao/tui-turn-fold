@@ -233,7 +233,6 @@ export function summaryParts(view: SegmentView, live: boolean, style: Style): st
 }
 
 type Memo<R> = { d: unknown[]; out: R };
-const expandedMemo = new WeakMap<SegmentView, Memo<string[]>>();
 const resultMemo = new WeakMap<object, Memo<string[]>>();
 
 function memo<K extends object, R>(cache: WeakMap<K, Memo<R>>, key: K, d: unknown[], fn: () => R): R {
@@ -324,39 +323,6 @@ function expandedCallRows(c: Call, done: boolean, style: Style, cwd: string): st
   return out;
 }
 
-export function formatExpandedLines(view: SegmentView, style: Style, cwd = ""): string[] {
-  return memo(expandedMemo, view, [...viewDeps(view, style), cwd], () => {
-    // Thinking can be long: keep the newest blocks, bound each block's height, and clip
-    // pathological single lines the same way diff rows are clipped.
-    const thoughtBlock = (thought: string): string[] => {
-      const raw = thought.split(/\r?\n/);
-      const rows = raw.slice(0, MAX_THOUGHT_LINES).map((line) => {
-        const text = line.trimEnd();
-        if (!text) return "";
-        const clipped = text.length > MAX_THOUGHT_CHARS ? `${text.slice(0, MAX_THOUGHT_CHARS - 1)}…` : text;
-        return `  ${style.fg("dim", `│ ${style.italic(clipped)}`)}`;
-      });
-      if (raw.length > MAX_THOUGHT_LINES) {
-        rows.push(`  ${style.fg("dim", `… +${raw.length - MAX_THOUGHT_LINES} lines`)}`);
-      }
-      return rows;
-    };
-    const thoughtRows = view.thoughts.slice(-MAX_THOUGHTS).map(thoughtBlock);
-    if (view.thoughts.length > MAX_THOUGHTS) {
-      thoughtRows.unshift([`  ${style.fg("dim", `… +${view.thoughts.length - MAX_THOUGHTS} earlier thoughts`)}`]);
-    }
-    const callRows = view.calls.filter(isFolded).map((c) => expandedCallRows(c, true, style, cwd));
-    const runningRows = view.running.filter(isFolded).map((c) => expandedCallRows(c, false, style, cwd));
-    // Newest first: the latest step sits at the top of an open fold, so a live turn never
-    // needs a scroll to show what it is thinking or doing right now. Each thought and each
-    // call keeps its own internal order; only the blocks are reversed.
-    const newestFirst = (groups: string[][]): string[] => groups.slice().reverse().flat();
-    if (runningRows.length) return [...newestFirst(runningRows), ...newestFirst(callRows), ...newestFirst(thoughtRows)];
-    if (view.thinkingActive) return [...newestFirst(thoughtRows), ...newestFirst(callRows), ...newestFirst(runningRows)];
-    return [...newestFirst(callRows), ...newestFirst(thoughtRows), ...newestFirst(runningRows)];
-  });
-}
-
 /**
  * Compose one ledger row: the label on the left, an optional scan column and arrow at the right.
  * The result is exactly `width` visible columns; narrow widths drop the arrow or degrade the
@@ -376,14 +342,15 @@ export function layoutRow(text: string, meta: string | undefined, arrow: string 
     const sgr = meta!.match(/^(\u001b\[[0-9;]*m)/)?.[1] ?? "";
     scan = `${sgr}${symbol}${sgr ? "\u001b[0m" : ""}`;
     scanW = 1;
-    // One cell for the symbol, one gap, one column for the label, and the arrow keeps its column.
-    showScan = w - scanW - 1 - arrowW >= 1;
+    // One cell for the symbol, one gap before the arrow, one column for the label.
+    showScan = w - scanW - (arrowText ? 1 : 0) - arrowW >= 1;
   }
   if (!showScan) { scan = ""; scanW = 0; }
-  const gap = showScan ? 1 : 0;
+  // The scan column and the arrow are separated by exactly one cell, like the README example.
+  const gap = showScan && arrowText ? 1 : 0;
   const base = truncateToWidth(text, Math.max(1, w - scanW - gap - arrowW), "…");
   const pad = Math.max(0, w - visibleWidth(base) - scanW - gap - arrowW);
-  return `${base}${" ".repeat(pad + gap)}${scan}${arrowText}`;
+  return `${base}${" ".repeat(pad)}${scan}${" ".repeat(gap)}${arrowText}`;
 }
 
 export interface ActionRow {

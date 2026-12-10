@@ -26,7 +26,7 @@ describe("layout row", () => {
 
   test("the full scan column keeps one space before the arrow", () => {
     const line = layoutRow("Read a.ts", tone("120ms"), "▸", 40);
-    expect(plain(line)).toBe(`${"Read a.ts"}${" ".repeat(40 - 10 - 5 - 1)} 120ms▸`);
+    expect(plain(line)).toBe(`${"Read a.ts"}${" ".repeat(40 - 10 - 5 - 1 - 1)} 120ms ▸`);
   });
 
   test("degrades failed, running and interrupted to one-cell symbols when narrow", () => {
@@ -45,7 +45,7 @@ describe("layout row", () => {
     const line = layoutRow("Bash(npm test)", tone("failed"), "▸", 8);
     const text = plain(line);
     expect(text.startsWith("Bash")).toBe(true);
-    expect(text.trimEnd().endsWith("✗▸")).toBe(true);
+    expect(text.trimEnd().endsWith("✗ ▸")).toBe(true);
     expect(visibleWidth(line)).toBe(8);
   });
 
