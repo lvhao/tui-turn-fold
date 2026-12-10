@@ -1,7 +1,7 @@
 import { type ExtensionAPI, type ExtensionContext, type ToolRenderers } from "@earendil-works/pi-coding-agent";
 import { sliceByColumn, truncateToWidth, visibleWidth, type Component, type TuiMouseEvent } from "@earendil-works/pi-tui";
 import {
-  callLabel, formatActionRows, formatDuration, formatToolCall, formatToolResult, formatTurnLine,
+  callLabel, formatActionRows, layoutRow, formatDuration, formatToolCall, formatToolResult, formatTurnLine,
   isFolded, isKnownTool, presentVerbFor, shouldSummarize, startsBlock,
   type FoldMode, type SegmentView,
 } from "./format.ts";
@@ -71,16 +71,8 @@ function clickableRows(getRows: () => { text: string; meta?: string; arrow?: str
       const rows = getRows();
       const key = rows.map((r) => `${r.text}\u0000${r.meta ?? ""}\u0000${r.arrow ?? ""}`).join("\u0001");
       if (cache && cache.width === width && cache.key === key) return cache.lines;
-      const rendered = rows.map(({ text, meta, arrow }) => {
-        const arrowW = arrow ? visibleWidth(arrow) : 0;
-        // Reserve a right-hand scan column so timing never collides with a long label.
-        const showMeta = Boolean(meta && width > visibleWidth(meta!) + arrowW + 4);
-        const metaW = showMeta ? visibleWidth(meta!) : 0;
-        const base = truncateToWidth(text, Math.max(1, width - metaW - (showMeta ? 1 : 0) - arrowW), "…");
-        const pad = Math.max(0, width - visibleWidth(base) - metaW - (showMeta ? 1 : 0) - arrowW);
-        const scan = showMeta ? meta! : "";
-        return `${base}${" ".repeat(pad + (showMeta ? 1 : 0))}${scan}${arrow ?? ""}`;
-      });
+      // layoutRow owns the width budget so the fold rows and the tests share one invariant.
+      const rendered = rows.map(({ text, meta, arrow }) => layoutRow(text, meta, arrow, width));
       cache = { width, key, lines: rendered };
       return rendered;
     },

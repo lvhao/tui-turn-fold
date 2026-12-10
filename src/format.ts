@@ -1,10 +1,11 @@
 /**
  * Tool catalog and pure memoized formatters for tui-turn-fold.
  */
+import { stripTerminalSequences, truncateToWidth, visibleWidth } from "@earendil-works/pi-tui";
 export type FoldMode = "smart" | "compact" | "off";
 export type Kind = "edit" | "search" | "read" | "list" | "mcp" | "agent" | "other" | "bash";
 export type RunningTool = { name: string; label: string; folded?: boolean };
-export type Call = RunningTool & { id?: string; ms?: number; error?: boolean; preview?: string; args?: any; result?: any };
+export type Call = RunningTool & { id?: string; ms?: number; error?: boolean; interrupted?: boolean; preview?: string; args?: any; result?: any };
 export type TurnStats = { updated: number; commands: number; read: number; searches: number; listed: number; failed: number };
 export type SegmentView = {
   /** Turn id: seeds the past/present verb and keeps the bar stable across reloads. */
@@ -353,6 +354,35 @@ export function formatExpandedLines(view: SegmentView, style: Style, cwd = ""): 
     if (view.thinkingActive) return [...newestFirst(thoughtRows), ...newestFirst(callRows), ...newestFirst(runningRows)];
     return [...newestFirst(callRows), ...newestFirst(thoughtRows), ...newestFirst(runningRows)];
   });
+}
+
+/**
+ * Compose one ledger row: the label on the left, an optional scan column and arrow at the right.
+ * The result is exactly `width` visible columns; narrow widths drop the arrow or degrade the
+ * scan column to a one-cell state symbol instead of pushing the label out of the row.
+ */
+export function layoutRow(text: string, meta: string | undefined, arrow: string | undefined, width: number): string {
+  const w = Math.max(1, width);
+  const arrowText = w > 1 ? arrow ?? "" : "";
+  const arrowW = visibleWidth(arrowText);
+  let scan = meta;
+  let scanW = meta ? visibleWidth(meta) : 0;
+  // Keep the full scan column only when the label still gets a readable share of the row.
+  let showScan = Boolean(meta && w > scanW + arrowW + 4);
+  const state = meta ? stripTerminalSequences(meta) : "";
+  const symbol = state === "failed" ? "✗" : state === "running…" ? "…" : state === "interrupted" ? "∅" : "";
+  if (!showScan && symbol) {
+    const sgr = meta!.match(/^(\u001b\[[0-9;]*m)/)?.[1] ?? "";
+    scan = `${sgr}${symbol}${sgr ? "\u001b[0m" : ""}`;
+    scanW = 1;
+    // One cell for the symbol, one gap, one column for the label, and the arrow keeps its column.
+    showScan = w - scanW - 1 - arrowW >= 1;
+  }
+  if (!showScan) { scan = ""; scanW = 0; }
+  const gap = showScan ? 1 : 0;
+  const base = truncateToWidth(text, Math.max(1, w - scanW - gap - arrowW), "…");
+  const pad = Math.max(0, w - visibleWidth(base) - scanW - gap - arrowW);
+  return `${base}${" ".repeat(pad + gap)}${scan}${arrowText}`;
 }
 
 export interface ActionRow {
