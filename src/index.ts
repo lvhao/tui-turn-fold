@@ -1,7 +1,7 @@
 import { type ExtensionAPI, type ExtensionContext, type ToolRenderers } from "@earendil-works/pi-coding-agent";
 import { sliceByColumn, truncateToWidth, visibleWidth, type Component, type TuiMouseEvent } from "@earendil-works/pi-tui";
 import {
-  callLabel, formatActionRows, layoutRow, formatDuration, formatToolCall, formatToolResult, formatTurnLine,
+  callLabel, formatActionRows, formatDuration, formatToolCall, formatToolResult, formatTurnLine, layoutRow,
   isFolded, isKnownTool, presentVerbFor, shouldSummarize, startsBlock,
   type FoldMode, type SegmentView,
 } from "./format.ts";
