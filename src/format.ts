@@ -247,9 +247,22 @@ function memo<K extends object, R>(cache: WeakMap<K, Memo<R>>, key: K, d: unknow
   return out;
 }
 
-const viewDeps = (v: SegmentView, s: Style): unknown[] => [
-  s, v.calls, v.calls.length, v.calls.at(-1), v.thoughts, v.thoughts.length, v.thoughts.at(-1),
-  v.running, v.running.length, v.running.at(-1),
+const clipThought = (text: string): string =>
+  text.length > MAX_THOUGHT_CHARS ? `${text.slice(0, MAX_THOUGHT_CHARS - 1)}…` : text;
+
+/** Only the first line feeds the row label; a streaming tail must not rebuild every row. */
+const thoughtHead = (thought: string): string => clipThought(cleanLine(thought.split(/\r?\n/, 1)[0] ?? "")) || "Thought";
+const thoughtKey = (thoughts: readonly string[]): string =>
+  thoughts.slice(-MAX_THOUGHTS).map(thoughtHead).join("\u0000");
+
+/** `view()` rebuilds running rows every frame, so compare what the ledger actually shows. */
+const runningKey = (running: readonly RunningTool[]): string =>
+  running.filter(isFolded).map((t) => `${t.name}\u0000${t.label}\u0000${t.folded === false ? 0 : 1}`).join("\u0001");
+
+const rowDeps = (v: SegmentView, s: Style, cwd: string): unknown[] => [
+  s, cwd, v.thinkingActive, v.stats,
+  v.calls, v.calls.length, v.calls.at(-1),
+  v.thoughts.length, thoughtKey(v.thoughts), runningKey(v.running),
 ];
 
 export const formatToolCall = (name: string, label: string, cwd: string, style: Style, failed = false): string => {
@@ -264,7 +277,25 @@ const clip = (text: string, max: number): string => (text.length > max ? `${text
  * One bar per turn: present tense while it runs, past tense once it settles.
  * The same line carries the tool ledger, so there is no separate summary row.
  */
+const barMemo = new WeakMap<object, Memo<string | undefined>>();
+
+const barDeps = (v: SegmentView, s: Style): unknown[] => {
+  const live = v.settled !== true;
+  return [
+    s, v.id, v.summary, v.settled, v.aborted, v.endedAt, v.stats,
+    // Settled bars never change again; live bars only need a rebuild when a whole second passes.
+    live ? formatDuration(Math.max(1000, v.durationMs)) : v.durationMs,
+    v.thinkingMs > 0 || v.thoughts.length > 0,
+    live ? formatDuration(Math.max(1000, v.thinkingMs)) : v.thinkingMs,
+    v.calls, v.calls.length, v.calls.at(-1), v.thoughts.length, runningKey(v.running),
+  ];
+};
+
 export function formatTurnLine(view: SegmentView, style: Style): string | undefined {
+  return memo(barMemo, view, barDeps(view, style), () => buildTurnLine(view, style));
+}
+
+function buildTurnLine(view: SegmentView, style: Style): string | undefined {
   if (view.summary) return view.summary;
   const live = view.settled !== true;
   const id = view.id ?? String(view.durationMs);
@@ -358,39 +389,76 @@ export interface ActionRow {
   label: string;
   /** Scan column: how long the action took, or why it could not finish. */
   meta?: string;
-  detail: string[];
+  /** Whether there is anything to open; lets the entry draw the arrow without building detail. */
+  hasDetail: boolean;
+  /** Detail lines, built on first read; empty when the row has nothing to open. */
+  readonly detail: string[];
 }
 
 const actionMemo = new WeakMap<object, Memo<ActionRow[]>>();
+const callDetailMemo = new WeakMap<object, Memo<string[]>>();
+
+/**
+ * A row whose detail is built on first read. Keeping the getter means callers still see an
+ * array, while a collapsed ledger never pays for tool output nobody asked to see.
+ */
+function actionRow(label: string, meta: string | undefined, build?: () => string[], cache = true): ActionRow {
+  const row = { label, meta, hasDetail: build !== undefined } as ActionRow;
+  let cached: string[] | undefined;
+  Object.defineProperty(row, "detail", {
+    enumerable: true,
+    get: () => {
+      if (!build) return [];
+      if (cache && cached) return cached;
+      const out = build();
+      if (cache) cached = out;
+      return out;
+    },
+  });
+  return row;
+}
+
+/** Tool output is immutable once a call settles, so identity-keyed reuse is safe. */
+const callDetail = (c: Call, style: Style, cwd: string): string[] =>
+  memo(callDetailMemo, c, [c.ms, c.error, c.interrupted, c.preview, c.args, c.result, style, cwd], () =>
+    expandedCallRows(c, true, style, cwd).slice(1));
+
+/** A live thought keeps streaming, so its detail is rebuilt on each read and stays current. */
+function thoughtDetail(thoughts: readonly string[], index: number, style: Style): string[] {
+  const raw = (thoughts[index] ?? "").split(/\r?\n/);
+  // The label already shows the first line; detail starts at the second and keeps the rail.
+  const detail = raw.slice(1, MAX_THOUGHT_LINES).map((line) => {
+    const text = cleanLine(line);
+    return text ? `  ${style.fg("dim", `│ ${style.italic(clipThought(text))}`)}` : "";
+  });
+  if (raw.length > MAX_THOUGHT_LINES) {
+    detail.push(`  ${style.fg("dim", `│ … +${raw.length - MAX_THOUGHT_LINES} lines`)}`);
+  }
+  return detail;
+}
 
 /** The expanded bar has two levels: one row per action, then that action's output on demand. */
 export function formatActionRows(view: SegmentView, style: Style, cwd = ""): ActionRow[] {
-  return memo(actionMemo, view, [...viewDeps(view, style), cwd], () => {
-    const thoughtBlock = (thought: string): ActionRow => {
-      const raw = thought.split(/\r?\n/);
-      const clipThought = (text: string): string =>
-        text.length > MAX_THOUGHT_CHARS ? `${text.slice(0, MAX_THOUGHT_CHARS - 1)}…` : text;
-      const head = clipThought(cleanLine(raw[0] ?? ""));
-      // The label already shows the first line; detail starts at the second and keeps the rail.
-      const detail = raw.slice(1, MAX_THOUGHT_LINES).map((line) => {
-        const text = cleanLine(line);
-        return text ? `  ${style.fg("dim", `│ ${style.italic(clipThought(text))}`)}` : "";
-      });
-      if (raw.length > MAX_THOUGHT_LINES) {
-        detail.push(`  ${style.fg("dim", `│ … +${raw.length - MAX_THOUGHT_LINES} lines`)}`);
-      }
+  return memo(actionMemo, view, rowDeps(view, style, cwd), () => {
+    const thoughts = view.thoughts;
+    const start = Math.max(0, thoughts.length - MAX_THOUGHTS);
+    const settled = view.settled === true;
+    const thoughtRows = thoughts.slice(start).map((_, offset) => {
+      const index = start + offset;
       // Thinking is not a tool call: a quiet rail keeps it distinct in the ledger.
-      return { label: `  ${style.fg("dim", `│ ${style.italic(head || "Thought")}`)}`, detail };
-    };
-    const thoughtRows = view.thoughts.slice(-MAX_THOUGHTS).map(thoughtBlock);
-    if (view.thoughts.length > MAX_THOUGHTS) {
-      thoughtRows.unshift({
-        label: `  ${style.fg("dim", `│ … +${view.thoughts.length - MAX_THOUGHTS} earlier thoughts`)}`,
-        detail: [],
-      });
+      return actionRow(
+        `  ${style.fg("dim", `│ ${style.italic(thoughtHead(thoughts[index] ?? ""))}`)}`,
+        undefined,
+        (thoughts[index] ?? "").includes("\n") ? () => thoughtDetail(thoughts, index, style) : undefined,
+        // A settled turn is immutable; a live one is read again each time detail is shown.
+        settled,
+      );
+    });
+    if (thoughts.length > MAX_THOUGHTS) {
+      thoughtRows.unshift(actionRow(`  ${style.fg("dim", `│ … +${thoughts.length - MAX_THOUGHTS} earlier thoughts`)}`, undefined));
     }
     const callRow = (c: Call, done: boolean): ActionRow => {
-      const lines = expandedCallRows(c, done, style, cwd);
+      const label = `  ${formatToolCall(c.name, c.label, cwd, style, Boolean(c.error || c.interrupted))}`;
       const meta = !done
         ? style.fg("dim", "running…")
         : c.interrupted
@@ -401,7 +469,8 @@ export function formatActionRows(view: SegmentView, style: Style, cwd = ""): Act
               ? style.fg("dim", formatDuration(c.ms))
               : undefined;
       // A running row has nothing to open: its state already sits in the meta column.
-      return { label: lines[0], meta, detail: done ? lines.slice(1) : [] };
+      const openable = done && (c.result !== undefined || !c.error || Boolean(c.preview));
+      return actionRow(label, meta, openable ? () => callDetail(c, style, cwd) : undefined);
     };
     const callRows = view.calls.filter(isFolded).map((c) => callRow(c, true));
     const runningRows = view.running.filter(isFolded).map((c) => callRow(c, false));

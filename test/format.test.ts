@@ -466,6 +466,54 @@ describe("fold summary", () => {
     const line = formatTurnLine(view({ summary: "old one-liner" }), style);
     expect(line).toBe("old one-liner");
   });
+  test("the cached bar follows the theme", () => {
+    const loud: Style = { fg: (color, text) => `<${color}>${text}</>`, bold: (text) => `*${text}*`, italic: (text) => `/${text}/` };
+    const v = view({ id: "t1", settled: true, durationMs: 4200 });
+    expect(formatTurnLine(v, style)).not.toBe(formatTurnLine(v, loud));
+  });
+
+  test("the cached bar refreshes when ledger stats replace the calls", () => {
+    const v = view({ id: "t1", settled: true, durationMs: 9000 });
+    v.stats = { updated: 0, commands: 0, failed: 0, read: 1, searches: 0, listed: 0 };
+    expect(formatTurnLine(v, style)).toContain("1 file read");
+    v.stats = { ...v.stats, read: 2 };
+    expect(formatTurnLine(v, style)).toContain("2 files read");
+  });
+
+  test("action rows follow a thinking flip without waiting for a new view", () => {
+    const v = view({
+      thinkingActive: true,
+      thoughts: ["plan"],
+      calls: [{ name: "read", label: "a.ts", preview: "a" }],
+    });
+    expect(formatActionRows(v, style)[0]!.label).toContain("plan");
+    v.thinkingActive = false;
+    expect(formatActionRows(v, style)[0]!.label).toContain("Read(");
+  });
+
+  test("a live thought detail re-reads the tail that arrived after the row was built", () => {
+    const v = view({ thoughts: ["head\ntail"] });
+    const rows = formatActionRows(v, style);
+    expect(rows[0]!.hasDetail).toBe(true);
+    expect(rows[0]!.detail.join("\n")).toContain("tail");
+    v.thoughts[0] = "head\ntail\nlater";
+    expect(rows[0]!.detail.join("\n")).toContain("later");
+  });
+
+  test("hasDetail matches whether a row has anything to open", () => {
+    const rows = formatActionRows(
+      view({
+        thoughts: ["one line", "head\ntail"],
+        calls: [
+          { name: "read", label: "done.ts", preview: "x" },
+          { name: "read", label: "error.ts", error: true },
+        ],
+        running: [{ name: "bash", label: "live", folded: true }],
+      }),
+      style,
+    );
+    for (const row of rows) expect(row.hasDetail).toBe(row.detail.length > 0);
+  });
 });
 
 describe("tool rows", () => {
