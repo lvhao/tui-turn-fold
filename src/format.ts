@@ -447,6 +447,8 @@ export interface ActionRow {
   readonly richDetail?: RichDetail;
   /** Glyph for the caret slot when the row has nothing to open (a thought keeps its `✻`). */
   idle?: string;
+  /** A thought keeps its `✻` while closed and only shows `▾` when open, so a long timeline is not a wall of carets. */
+  idleOnly?: boolean;
   /** Colour of the caret when the row opens: green/red for tool status, dim for thoughts. */
   tone?: string;
   /** Whether a rich result exists, without building it. */
@@ -677,7 +679,8 @@ export function formatActionRows(view: SegmentView, style: Style, cwd = ""): Act
         settled,
       );
       thought.tone = "dim";
-      thought.idle = style.fg("accent", "✻");
+      thought.idle = style.fg("dim", "✻");
+      thought.idleOnly = true;
       rows.push(thought);
     };
 

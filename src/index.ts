@@ -237,7 +237,8 @@ export function foldEntry(o: {
       rows.push({
         // The caret sits next to the bullet, in the label's caret slot; hasDetail keeps it cheap
         // because the detail array is only built once the row is opened.
-        text: action.label.replace(CARET_SLOT, action.hasDetail ? o.theme.fg(action.tone ?? "warning", detailOpen ? "▾" : "▸") : action.idle ?? " "),
+        text: action.label.replace(CARET_SLOT, action.hasDetail && (detailOpen || !action.idleOnly)
+          ? o.theme.fg(action.tone ?? "warning", detailOpen ? "▾" : "▸") : action.idle ?? " "),
         meta: action.meta,
         arrow: undefined,
         onClick: () => {

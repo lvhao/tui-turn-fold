@@ -77,7 +77,7 @@ function mount(v: SegmentView, rich?: TestRenderer) {
     expect(rendered.slice(y + 1, y + 3).join("\n")).toContain(detail);
   };
   const closed = (needle: string): void => {
-    expect(lines()[row(needle)]).toContain("▸");
+    expect(lines()[row(needle)]).toMatch(/[▸✻]/);
   };
   return { component, lines, row, click, openWith, closed };
 }
