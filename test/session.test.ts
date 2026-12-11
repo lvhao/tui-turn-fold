@@ -159,7 +159,7 @@ describe("turn fold session", () => {
 
     const view = h.session.resolve(h.of("turn-fold-final")[0].data.id)!;
     const lines = formatActionRows(view, style, "/repo").flatMap((row) => [row.label, ...row.detail]);
-    expect(lines.some((line) => line.includes("Read 2 lines"))).toBe(true);
+    expect(lines.some((line) => line.includes("line1"))).toBe(true);
     expect(lines.some((line) => line.includes("line2"))).toBe(true);
   });
 

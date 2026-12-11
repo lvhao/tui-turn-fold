@@ -2,6 +2,7 @@ import { describe, expect, test } from "bun:test";
 import { readFileSync, readdirSync } from "node:fs";
 import {
   BULLET,
+  CARET_SLOT,
   formatActionRows,
   formatClock,
   formatDuration,
@@ -149,7 +150,7 @@ describe("fold summary", () => {
       }),
       style,
     );
-    expect(line).toBe(`✻ ${presentVerbFor("t1")}… (4s) · 1 command`);
+    expect(line).toMatch(/^✻ Working 4s · 1 command · \d{1,2}:\d{2} [AP]M$/);
   });
 
   test("the caret rides next to the status, before the ledger", () => {
@@ -158,7 +159,7 @@ describe("fold summary", () => {
       style,
       "▸",
     );
-    expect(line).toContain(`(4s) ▸ · 1 command`);
+    expect(line).toContain(`Working 4s ▸ · 1 command`);
   });
 
   test("a persisted summary still carries the caret", () => {
@@ -246,8 +247,8 @@ describe("fold summary", () => {
       style,
     );
     // Chronological order, but both labels start their argument in the same column after the tag.
-    expect(rows[0]!.label).toBe(`  ${BULLET} Read  src/a.ts`);
-    expect(rows[1]!.label).toBe(`  ${BULLET} Bash  npm test`);
+    expect(rows[0]!.label).toBe(`  ● ${CARET_SLOT} Read  src/a.ts`);
+    expect(rows[1]!.label).toBe(`  ● ${CARET_SLOT} Bash  npm test`);
   });
 
   test("a chained command shows one clause on the row and the full line in detail", () => {
@@ -265,7 +266,7 @@ describe("fold summary", () => {
     );
     expect(rows[0]!.label).toContain("wc -l a.ts …");
     expect(rows[0]!.label).not.toContain("grep");
-    expect(rows[0]!.detail[0]).toBe("  │ $ wc -l a.ts && grep TODO b.ts");
+    expect(rows[0]!.detail[0]).toBe("      │ $ wc -l a.ts && grep TODO b.ts");
     expect(rows[0]!.detail.join("\n")).toContain("606 a.ts");
   });
 
@@ -274,7 +275,7 @@ describe("fold summary", () => {
       view({ calls: [{ name: "read", label: "a.ts", result: "alpha\nbeta" }] }),
       style,
     );
-    expect(rows[0]!.detail).toEqual(["  │ Read 2 lines", "  │ alpha", "  │ beta"]);
+    expect(rows[0]!.detail).toEqual(["      │ alpha", "      │ beta"]);
   });
 
   test("reason labels break with centered dots, not commas", () => {
@@ -322,7 +323,7 @@ describe("fold summary", () => {
   test("adjacent thinking blocks collapse into one ×N row", () => {
     const rows = formatActionRows(view({ thoughts: ["first", "second", "third"] }), style);
     expect(rows).toHaveLength(1);
-    expect(rows[0]!.label).toBe("  ✻ third ×3");
+    expect(rows[0]!.label).toBe(`  ○ ${CARET_SLOT} Thinking  ×3  third`);
   });
 
   test("action rows keep a running tool above finished calls", () => {
@@ -368,7 +369,7 @@ describe("fold summary", () => {
       ],
     }), style);
     expect(rows[0]!.meta).toBe("running…");
-    expect(rows[1]!.meta).toBe("120ms");
+    expect(rows[1]!.meta).toBeUndefined();
     expect(rows[2]!.meta).toBe("failed");
     expect(rows[3]!.meta).toBeUndefined();
   });
@@ -414,13 +415,13 @@ describe("fold summary", () => {
   test("thinking keeps its own rail on every line", () => {
     const rows = formatActionRows(view({ thoughts: ["plan\nstep two\n\nstep four"] }), style);
     expect(rows).toHaveLength(1);
-    expect(rows[0]!.label).toBe("  ✻ plan");
-    expect(rows[0]!.detail).toEqual(["  │ step two", "", "  │ step four"]);
+    expect(rows[0]!.label).toBe(`  ○ ${CARET_SLOT} Thinking      plan`);
+    expect(rows[0]!.detail).toEqual(["      │ step two", "", "      │ step four"]);
   });
 
   test("a single-line thought has nothing to open", () => {
     const rows = formatActionRows(view({ thoughts: ["only line"] }), style);
-    expect(rows[0]!.label).toBe("  ✻ only line");
+    expect(rows[0]!.label).toBe(`  ○ ${CARET_SLOT} Thinking      only line`);
     expect(rows[0]!.detail).toEqual([]);
   });
 
@@ -475,7 +476,7 @@ describe("fold summary", () => {
       }],
     }), style);
     expect(rows[0]!.meta).toBe("failed");
-    expect(rows[0]!.detail[0]).toBe("  │ boom");
+    expect(rows[0]!.detail).toEqual(["      │ $ npm test", "      │ boom"]);
     expect(rows[0]!.detail.join("\n")).not.toContain("failed");
   });
 
@@ -484,7 +485,7 @@ describe("fold summary", () => {
       calls: [{ name: "bash", label: "npm test", error: true, ms: 900, preview: "boom" }],
     }), style);
     expect(rows[0]!.meta).toBe("failed");
-    expect(rows[0]!.detail).toEqual(["  │ boom"]);
+    expect(rows[0]!.detail).toEqual(["      │ $ npm test", "      │ boom"]);
   });
 
   test("caps the thinking an expanded bar prints", () => {
@@ -496,7 +497,7 @@ describe("fold summary", () => {
     );
     const lines = rows.flatMap((row) => [row.label, ...row.detail]);
     expect(lines.some((l) => l.includes("×12"))).toBe(true);
-    expect(lines.some((l) => l.includes("… +35 lines"))).toBe(true);
+    expect(lines.some((l) => l.includes("… 35 more lines"))).toBe(true);
     expect(lines.some((l) => l.includes("x".repeat(299)))).toBe(true);
     expect(lines.every((l) => l.startsWith("  ") && l.length < 400)).toBe(true);
   });
@@ -592,14 +593,24 @@ describe("fold summary", () => {
     expect(after[0]!.detail.join("\n")).toContain("I will inspect the src files.");
   });
 
+  test("a terminal detail is `$ command` plus output, five lines in all", () => {
+    const out = ["606 src/format.ts", "307 src/index.ts", "469 src/session.ts", "a", "b", "c", "d", "e", "f"].join("\n");
+    const rows = formatActionRows(view({ calls: [{ name: "bash", label: "wc -l src/*.ts", result: out }] }), style);
+    expect(rows[0]!.detail).toEqual([
+      "      │ $ wc -l src/*.ts", "      │ 606 src/format.ts", "      │ 307 src/index.ts", "      │ 469 src/session.ts", "      │ a",
+      "      │ … 5 more lines",
+    ]);
+  });
+
   test("expanded detail stops after five lines", () => {
     const rows = formatActionRows(
       view({ calls: [{ name: "read", label: "a.ts", result: Array.from({ length: 9 }, (_, i) => `line ${i}`).join("\n") }] }),
       style,
     );
+    // `read` has no `$` line, so five output lines show and four are summarized.
     expect(rows[0]!.detail).toHaveLength(6);
-    expect(rows[0]!.detail[4]).toContain("line 3");
-    expect(rows[0]!.detail[5]).toContain("… +5 lines");
+    expect(rows[0]!.detail[4]).toContain("line 4");
+    expect(rows[0]!.detail[5]).toContain("… 4 more lines");
   });
 
   test("a live thought detail re-reads the tail that arrived after the row was built", () => {

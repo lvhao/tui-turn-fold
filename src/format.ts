@@ -79,6 +79,8 @@ const PAD = "     ";
 const foldPrefix = (s: Style): string => `  ${s.fg("dim", "⎿ \u00a0")}`;
 /** The expanded ledger's tool column: aligned names, a two-space gutter, then the argument. */
 const TAG_MIN = 4, TAG_MAX = 10;
+/** Where an action row's disclosure caret goes; the entry swaps it for ▸/▾ or a blank. */
+export const CARET_SLOT = "\u0001";
 /** Shell labels longer than this move their command into the row's detail. */
 const BASH_PREVIEW = 64;
 /** Details hang from the same column as the action bullet, so the eye can follow one step. */
@@ -320,6 +322,7 @@ const barDeps = (v: SegmentView, s: Style, caret: string): unknown[] => {
     v.thinkingMs > 0 || v.thoughts.length > 0,
     live ? formatDuration(Math.max(1000, v.thinkingMs)) : v.thinkingMs,
     v.calls, v.calls.length, v.calls.at(-1), v.thoughts.length, runningKey(v.running), caret,
+    live ? formatClock(Date.now()) : undefined,
   ];
 };
 
@@ -349,7 +352,7 @@ function buildTurnLine(view: SegmentView, style: Style, caret: string): string |
   if (!parts.length && counts.length) counts = [counts[0][0].toUpperCase() + counts[0].slice(1), ...counts.slice(1)];
   parts.push(...counts.slice(0, Math.max(0, 3 - parts.length)));
   const head = live
-    ? `${style.fg("accent", "✻")} ${style.fg("accent", `${presentVerbFor(id)}… (${dur})`)}`
+    ? `${style.fg("accent", "✻")} ${style.bold(style.fg("accent", `Working ${dur}`))}`
     : view.aborted
       ? `${dim("∷")} ${dim(`Interrupted after ${dur}`)}`
       : `${dim("✻")} ${dim(`${pastVerbFor(id)} for ${dur}`)}`;
@@ -358,7 +361,8 @@ function buildTurnLine(view: SegmentView, style: Style, caret: string): string |
   const body = parts.join(" · ");
   if (body) line += DOT + dim(body);
   if (failed) line += DOT + style.fg("error", `${failed} failed`);
-  if (!live && !view.aborted && view.endedAt !== undefined) line += DOT + dim(`done ${formatClock(view.endedAt)}`);
+  if (live) line += DOT + dim(formatClock(Date.now()));
+  else if (!view.aborted && view.endedAt !== undefined) line += DOT + dim(`done ${formatClock(view.endedAt)}`);
   return line;
 }
 
@@ -439,6 +443,8 @@ export interface ActionRow {
   readonly detail: string[];
   /** Rich tool result, built on first read; absent for thoughts. */
   readonly richDetail?: RichDetail;
+  /** Glyph for the caret slot when the row has nothing to open (a thought keeps its `✻`). */
+  idle?: string;
   /** Whether a rich result exists, without building it. */
   hasRich: boolean;
 }
@@ -474,12 +480,30 @@ function actionRow(
   return row;
 }
 
-/** Tool output is immutable once a call settles, so identity-keyed reuse is safe. */
-const callDetail = (c: Call, style: Style, cwd: string, command: boolean): string[] =>
-  memo(callDetailMemo, c, [c.ms, c.error, c.interrupted, c.preview, c.args, c.result, c.label, style, cwd, command], () => {
-    const out = expandedCallRows(c, true, style, cwd).slice(1).map((line) => ledgerDetail(line, style));
-    // A clipped shell label keeps its full command at the top of the detail.
-    if (command) out.unshift(`${detailSpine(style)}${style.fg("dim", "$ ")}${cleanLine(shortLabel(c.name, c.label, cwd))}`);
+/** The detail panel hangs under the tag column, past the bullet and caret slots. */
+const boxRail = (s: Style): string => `      ${s.fg("dim", "│ ")}`;
+const MAX_DETAIL_LINES = 5;
+
+/**
+ * Tool detail is a fixed panel: a green `$ command` line, then the output, five lines in total.
+ * Anything beyond that is summarized as `… N more lines`; errors colour only the error lines.
+ * Tool output is immutable once a call settles, so identity-keyed reuse is safe.
+ */
+const callDetail = (c: Call, style: Style, cwd: string): string[] =>
+  memo(callDetailMemo, c, [c.ms, c.error, c.interrupted, c.preview, c.args, c.result, c.label, style, cwd], () => {
+    const rail = boxRail(style);
+    const bash = kindOf(c.name) === "bash";
+    const head = bash ? [`${rail}${style.fg("success", "$ ")}${style.fg("success", cleanLine(shortLabel(c.name, c.label, cwd)))}`] : [];
+    const raw = c.name === "write" && typeof c.args?.content === "string"
+      ? stripTerminalSequences(c.args.content)
+      : c.result !== undefined ? richText(c.result) : c.preview ?? "";
+    const body = raw.replace(/\s+$/, "").split(/\r?\n/).map((l) => (l.length > 300 ? `${l.slice(0, 299)}…` : l));
+    const hasBody = raw.trim() !== "";
+    const room = Math.max(0, MAX_DETAIL_LINES - head.length);
+    const shown = hasBody ? body.slice(0, room) : [];
+    const tone = (l: string): string => (c.error && /fatal|error|fail|denied|not found|cannot|can't|couldn't/i.test(l) ? style.fg("error", l) : l);
+    const out = [...head, ...shown.map((l) => `${rail}${tone(l)}`)];
+    if (hasBody && body.length > room) out.push(`${rail}${style.fg("warning", `… ${body.length - room} more lines`)}`);
     return out;
   });
 
@@ -489,20 +513,19 @@ function thoughtDetail(thoughts: readonly string[], index: number, style: Style)
   // The label already shows the first line; detail starts at the second and keeps the rail.
   const detail = raw.slice(1, MAX_THOUGHT_LINES).map((line) => {
     const text = cleanLine(line);
-    return text ? `${detailSpine(style)}${style.italic(clipThought(text))}` : "";
+    return text ? `${boxRail(style)}${style.italic(clipThought(text))}` : "";
   });
   if (raw.length > MAX_THOUGHT_LINES) {
-    detail.push(`${detailSpine(style)}${style.fg("dim", `… +${raw.length - MAX_THOUGHT_LINES} lines`)}`);
+    detail.push(`${boxRail(style)}${style.fg("warning", `… ${raw.length - MAX_THOUGHT_LINES} more lines`)}`);
   }
   return detail;
 }
 
-const MAX_DETAIL_LINES = 5;
 /** Expanded details stop after five lines; the tail is summarized in place. */
 const cappedDetail = (lines: string[], s: Style): string[] =>
   lines.length <= MAX_DETAIL_LINES
     ? lines
-    : [...lines.slice(0, MAX_DETAIL_LINES), `${detailSpine(s)}${s.fg("dim", `… +${lines.length - MAX_DETAIL_LINES} lines`)}`];
+    : [...lines.slice(0, MAX_DETAIL_LINES), `${boxRail(s)}${s.fg("warning", `… ${lines.length - MAX_DETAIL_LINES} more lines`)}`];
 
 const MAX_RICH_CHARS = 40_000;
 const FENCE = "````";
@@ -600,29 +623,28 @@ export function formatActionRows(view: SegmentView, style: Style, cwd = ""): Act
     // One aligned tag column for the whole ledger; long MCP names truncate to it.
     const tagWidth = Math.min(
       TAG_MAX,
-      Math.max(TAG_MIN, ...[...shownCalls, ...shownRunning].map((c) => visibleWidth(displayName(c.name)))),
+      Math.max(TAG_MIN, thoughts.length ? "Thinking".length : 0, ...[...shownCalls, ...shownRunning].map((c) => visibleWidth(displayName(c.name)))),
     );
     const callRow = (c: Call, done: boolean, fallback: string): ActionRow => {
       const arg = shortLabel(c.name, c.label, cwd);
       const preview = kindOf(c.name) === "bash" ? bashPreview(arg) : { text: arg, clipped: false };
-      const label = `  ${style.fg(c.error || c.interrupted ? "error" : "success", BULLET)} ${tagCell(c.name, tagWidth, style)}${preview.text ? `  ${preview.text}` : ""}`;
+      const bad = Boolean(c.error || c.interrupted);
+      // Bullet, caret slot (filled by the entry from the row's open state), tag, then the argument.
+      const label = `  ${style.fg(bad ? "error" : "success", done ? "●" : "○")} ${CARET_SLOT} ${tagCell(c.name, tagWidth, style)}${preview.text ? `  ${preview.text}` : ""}`;
+      // Durations stay out of the row; only states that need attention reach the right-hand column.
       const meta = !done
         ? style.fg("dim", "running…")
         : c.interrupted
           ? style.fg("error", "interrupted")
           : c.error
             ? style.fg("error", "failed")
-            : typeof c.ms === "number"
-              ? style.fg("dim", formatDuration(c.ms))
-              : undefined;
-      // A running row has nothing to open; a clipped command still has its full text to show.
+            : undefined;
+      // A running row has nothing to open.
       const openable = done && (c.result !== undefined || !c.error || Boolean(c.preview) || preview.clipped);
       // Every live and persisted call carries its tool call id; only hand-built or pre-v3
       // calls fall back to their position, which is safe because those views are immutable.
       const key = c.id ? `call:${c.id}` : fallback;
-      return actionRow(key, label, meta, openable
-        ? () => cappedDetail(callDetail(c, style, cwd, preview.clipped), style)
-        : undefined, true, done && openable && hasResultContent(c.result) ? () => richToolDetail(c, cwd) : undefined);
+      return actionRow(key, label, meta, openable ? () => callDetail(c, style, cwd) : undefined);
     };
 
     const rows: ActionRow[] = [];
@@ -633,16 +655,20 @@ export function formatActionRows(view: SegmentView, style: Style, cwd = ""): Act
       const indices = thinkingRun;
       thinkingRun = undefined;
       const latest = thoughts[indices.at(-1)!] ?? "";
-      const count = indices.length > 1 ? ` ${style.fg("dim", `×${indices.length}`)}` : "";
-      const label = `  ${style.fg("dim", "✻ ")}${style.italic(thoughtHead(latest))}${count}`;
+      // The tag column is shared with tools; `×N` fills the cell before the text.
+      const count = style.fg("dim", (indices.length > 1 ? `×${indices.length}` : "").padEnd(3));
+      const tag = style.bold(style.fg("accent", "Thinking".padEnd(tagWidth)));
+      const label = `  ${style.fg("dim", "○")} ${CARET_SLOT} ${tag}  ${count} ${style.italic(thoughtHead(latest))}`;
       const hasDetail = indices.some((i) => (thoughts[i] ?? "").includes("\n"));
-      rows.push(actionRow(
+      const thought = actionRow(
         `thought:${indices[0]}`,
         label,
         undefined,
         hasDetail ? () => cappedDetail(indices.flatMap((i) => thoughtDetail(thoughts, i, style)), style) : undefined,
         settled,
-      ));
+      );
+      thought.idle = style.fg("accent", "✻");
+      rows.push(thought);
     };
 
     const callsById = new Map(shownCalls.filter((c) => c.id).map((c) => [c.id!, c]));

@@ -1,7 +1,7 @@
 import { type ExtensionAPI, type ExtensionContext, getMarkdownTheme, highlightCode, type ToolRenderers } from "@earendil-works/pi-coding-agent";
 import { Markdown, sliceByColumn, truncateToWidth, visibleWidth, type Component, type TuiMouseEvent } from "@earendil-works/pi-tui";
 import {
-  callLabel, BULLET, formatActionRows, formatDuration, formatToolCall, formatToolResult, formatTurnLine, layoutRow,
+  callLabel, BULLET, CARET_SLOT, formatActionRows, formatDuration, formatToolCall, formatToolResult, formatTurnLine, layoutRow,
   isFolded, isKnownTool, presentVerbFor, shouldSummarize, startsBlock,
   type FoldMode, type RichDetail, type SegmentView,
 } from "./format.ts";
@@ -235,10 +235,11 @@ export function foldEntry(o: {
     formatActionRows(view, o.theme, o.cwd()).forEach((action) => {
       const detailOpen = detailIds.has(action.key);
       rows.push({
-        text: action.label,
+        // The caret sits next to the bullet, in the label's caret slot; hasDetail keeps it cheap
+        // because the detail array is only built once the row is opened.
+        text: action.label.replace(CARET_SLOT, action.hasDetail ? o.theme.fg("warning", detailOpen ? "▾" : "▸") : action.idle ?? " "),
         meta: action.meta,
-        // hasDetail keeps the arrow cheap: the detail array is only built once it is opened.
-        arrow: action.hasDetail ? (detailOpen ? "▾" : "▸") : undefined,
+        arrow: undefined,
         onClick: () => {
           if (!action.hasDetail) return;
           if (detailOpen) detailIds.delete(action.key); else detailIds.add(action.key);
