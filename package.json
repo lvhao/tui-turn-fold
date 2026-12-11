@@ -1,6 +1,6 @@
 {
   "name": "tui-turn-fold",
-  "version": "0.1.4",
+  "version": "0.1.5",
   "description": "One line per pi turn: fold thinking and tool calls into a Claude Code-style summary; click or ctrl+o to expand.",
   "type": "module",
   "keywords": [
@@ -36,7 +36,7 @@
     "@earendil-works/pi-tui": "*"
   },
   "pi": {
-    "image": "https://unpkg.com/tui-turn-fold@0.1.4/docs/preview.png",
+    "image": "https://unpkg.com/tui-turn-fold@0.1.5/docs/preview.png",
     "extensions": [
       "./src/index.ts"
     ]
