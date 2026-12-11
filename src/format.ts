@@ -447,6 +447,8 @@ export interface ActionRow {
   readonly richDetail?: RichDetail;
   /** Glyph for the caret slot when the row has nothing to open (a thought keeps its `✻`). */
   idle?: string;
+  /** Colour of the caret when the row opens: green/red for tool status, dim for thoughts. */
+  tone?: string;
   /** Whether a rich result exists, without building it. */
   hasRich: boolean;
 }
@@ -632,7 +634,7 @@ export function formatActionRows(view: SegmentView, style: Style, cwd = ""): Act
       const preview = kindOf(c.name) === "bash" ? bashPreview(arg) : { text: arg, clipped: false };
       const bad = Boolean(c.error || c.interrupted);
       // Bullet, caret slot (filled by the entry from the row's open state), tag, then the argument.
-      const label = `  ${style.fg(bad ? "error" : "success", done ? "●" : "○")} ${CARET_SLOT} ${tagCell(c.name, tagWidth, style)}${preview.text ? `  ${preview.text}` : ""}`;
+      const label = `  ${CARET_SLOT} ${tagCell(c.name, tagWidth, style)}${preview.text ? `  ${preview.text}` : ""}`;
       // Durations stay out of the row; only states that need attention reach the right-hand column.
       const meta = !done
         ? style.fg("dim", "running…")
@@ -646,7 +648,11 @@ export function formatActionRows(view: SegmentView, style: Style, cwd = ""): Act
       // Every live and persisted call carries its tool call id; only hand-built or pre-v3
       // calls fall back to their position, which is safe because those views are immutable.
       const key = c.id ? `call:${c.id}` : fallback;
-      return actionRow(key, label, meta, openable ? () => callDetail(c, style, cwd) : undefined);
+      // One glyph per row: the caret doubles as the status mark, so no separate bullet.
+      const row = actionRow(key, label, meta, openable ? () => callDetail(c, style, cwd) : undefined);
+      row.tone = bad ? "error" : "success";
+      row.idle = style.fg(row.tone, done ? "●" : "○");
+      return row;
     };
 
     const rows: ActionRow[] = [];
@@ -661,7 +667,7 @@ export function formatActionRows(view: SegmentView, style: Style, cwd = ""): Act
       // `×N` hangs off the tag. The tag is dim: thoughts recede, tool names carry the weight.
       const tag = `${style.fg("dim", "Thinking")}${indices.length > 1 ? ` ${style.fg("dim", `×${indices.length}`)}` : ""}`;
       const pad = " ".repeat(Math.max(0, tagWidth - visibleWidth(tag)));
-      const label = `  ${style.fg("dim", "○")} ${CARET_SLOT} ${tag}${pad}  ${style.fg("dim", style.italic(thoughtHead(latest)))}`;
+      const label = `  ${CARET_SLOT} ${tag}${pad}  ${style.fg("dim", style.italic(thoughtHead(latest)))}`;
       const hasDetail = indices.some((i) => (thoughts[i] ?? "").includes("\n"));
       const thought = actionRow(
         `thought:${indices[0]}`,
@@ -670,6 +676,7 @@ export function formatActionRows(view: SegmentView, style: Style, cwd = ""): Act
         hasDetail ? () => cappedDetail(indices.flatMap((i) => thoughtDetail(thoughts, i, style)), style) : undefined,
         settled,
       );
+      thought.tone = "dim";
       thought.idle = style.fg("accent", "✻");
       rows.push(thought);
     };
