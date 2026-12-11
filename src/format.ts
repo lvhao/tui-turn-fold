@@ -79,8 +79,6 @@ const PAD = "     ";
 const foldPrefix = (s: Style): string => `  ${s.fg("dim", "⎿ \u00a0")}`;
 /** The expanded ledger's tool column: aligned names, a two-space gutter, then the argument. */
 const TAG_MIN = 4, TAG_MAX = 10;
-/** `Thinking ×12` is the widest thought tag. */
-const THOUGHT_TAG = 12;
 /** Where an action row's disclosure caret goes; the entry swaps it for ▸/▾ or a blank. */
 export const CARET_SLOT = "\u0001";
 /** Shell labels longer than this move their command into the row's detail. */
@@ -489,6 +487,8 @@ function actionRow(
 /** The detail panel hangs under the tag column, past the bullet and caret slots. */
 const boxRail = (s: Style): string => `      ${s.fg("dim", "│ ")}`;
 const MAX_DETAIL_LINES = 5;
+/** A thought's detail hangs under its text, which starts right after the glyph. */
+const thoughtRail = (s: Style): string => `    ${s.fg("dim", "│ ")}`;
 
 /**
  * Tool detail is a fixed panel: a green `$ command` line, then the output, five lines in total.
@@ -519,10 +519,10 @@ function thoughtDetail(thoughts: readonly string[], index: number, style: Style)
   // The label already shows the first line; detail starts at the second and keeps the rail.
   const detail = raw.slice(1, MAX_THOUGHT_LINES).map((line) => {
     const text = cleanLine(line);
-    return text ? `${boxRail(style)}${style.italic(clipThought(text))}` : "";
+    return text ? `${thoughtRail(style)}${style.italic(clipThought(text))}` : "";
   });
   if (raw.length > MAX_THOUGHT_LINES) {
-    detail.push(`${boxRail(style)}${style.fg("warning", `… ${raw.length - MAX_THOUGHT_LINES} more lines`)}`);
+    detail.push(`${thoughtRail(style)}${style.fg("warning", `… ${raw.length - MAX_THOUGHT_LINES} more lines`)}`);
   }
   return detail;
 }
@@ -531,7 +531,7 @@ function thoughtDetail(thoughts: readonly string[], index: number, style: Style)
 const cappedDetail = (lines: string[], s: Style): string[] =>
   lines.length <= MAX_DETAIL_LINES
     ? lines
-    : [...lines.slice(0, MAX_DETAIL_LINES), `${boxRail(s)}${s.fg("warning", `… ${lines.length - MAX_DETAIL_LINES} more lines`)}`];
+    : [...lines.slice(0, MAX_DETAIL_LINES), `${thoughtRail(s)}${s.fg("warning", `… ${lines.length - MAX_DETAIL_LINES} more lines`)}`];
 
 const MAX_RICH_CHARS = 40_000;
 const FENCE = "````";
@@ -627,9 +627,9 @@ export function formatActionRows(view: SegmentView, style: Style, cwd = ""): Act
     const shownCalls = view.calls.filter(isFolded);
     const shownRunning = view.running.filter(isFolded);
     // One aligned tag column for the whole ledger; long MCP names truncate to it.
-    const tagWidth = Math.max(
-      thoughts.length ? THOUGHT_TAG : 0,
-      Math.min(TAG_MAX, Math.max(TAG_MIN, ...[...shownCalls, ...shownRunning].map((c) => visibleWidth(displayName(c.name))))),
+    const tagWidth = Math.min(
+      TAG_MAX,
+      Math.max(TAG_MIN, ...[...shownCalls, ...shownRunning].map((c) => visibleWidth(displayName(c.name)))),
     );
     const callRow = (c: Call, done: boolean, fallback: string): ActionRow => {
       const arg = shortLabel(c.name, c.label, cwd);
@@ -665,11 +665,10 @@ export function formatActionRows(view: SegmentView, style: Style, cwd = ""): Act
       const indices = thinkingRun;
       thinkingRun = undefined;
       const latest = thoughts[indices.at(-1)!] ?? "";
-      // Thinking shares the tag column with tools, so its text starts where a command starts;
-      // `×N` hangs off the tag. The tag is dim: thoughts recede, tool names carry the weight.
-      const tag = `${style.fg("dim", "Thinking")}${indices.length > 1 ? ` ${style.fg("dim", `×${indices.length}`)}` : ""}`;
-      const pad = " ".repeat(Math.max(0, tagWidth - visibleWidth(tag)));
-      const label = `  ${CARET_SLOT} ${tag}${pad}  ${style.fg("dim", style.italic(thoughtHead(latest)))}`;
+      // A thought is prose, not a command: no tag column, just a dim italic line after its glyph.
+      // That keeps the tool names as the only bold anchors in the ledger.
+      const count = indices.length > 1 ? `${style.fg("dim", `×${indices.length}`)} ` : "";
+      const label = `  ${CARET_SLOT} ${count}${style.fg("dim", style.italic(thoughtHead(latest)))}`;
       const hasDetail = indices.some((i) => (thoughts[i] ?? "").includes("\n"));
       const thought = actionRow(
         `thought:${indices[0]}`,

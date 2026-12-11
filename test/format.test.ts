@@ -323,7 +323,7 @@ describe("fold summary", () => {
   test("adjacent thinking blocks collapse into one ×N row", () => {
     const rows = formatActionRows(view({ thoughts: ["first", "second", "third"] }), style);
     expect(rows).toHaveLength(1);
-    expect(rows[0]!.label).toBe(`  ${CARET_SLOT} Thinking ×3   third`);
+    expect(rows[0]!.label).toBe(`  ${CARET_SLOT} ×3 third`);
   });
 
   test("action rows keep a running tool above finished calls", () => {
@@ -415,13 +415,13 @@ describe("fold summary", () => {
   test("thinking keeps its own rail on every line", () => {
     const rows = formatActionRows(view({ thoughts: ["plan\nstep two\n\nstep four"] }), style);
     expect(rows).toHaveLength(1);
-    expect(rows[0]!.label).toBe(`  ${CARET_SLOT} Thinking      plan`);
-    expect(rows[0]!.detail).toEqual(["      │ step two", "", "      │ step four"]);
+    expect(rows[0]!.label).toBe(`  ${CARET_SLOT} plan`);
+    expect(rows[0]!.detail).toEqual(["    │ step two", "", "    │ step four"]);
   });
 
   test("a single-line thought has nothing to open", () => {
     const rows = formatActionRows(view({ thoughts: ["only line"] }), style);
-    expect(rows[0]!.label).toBe(`  ${CARET_SLOT} Thinking      only line`);
+    expect(rows[0]!.label).toBe(`  ${CARET_SLOT} only line`);
     expect(rows[0]!.detail).toEqual([]);
   });
 
