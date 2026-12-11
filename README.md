@@ -2,7 +2,7 @@
 
 A [pi](https://pi.dev) extension that keeps the transcript quiet: progress lives in one line at the bottom, and each turn collapses into one Claude Code-style turn bar that starts as a stopwatch and settles into a ledger line. Details are one click (or `ctrl+o`) away.
 
-![tui-turn-fold expanded tool detail: a faint wrapped command above output on a dim rail, capped with a click-to-expand hint](docs/demo.png)
+![tui-turn-fold: the collapsed turn bar, and the expanded ledger with thinking and tools interleaved in time order, one glyph per row, and tool detail capped at five lines](docs/demo.png)
 
 ```text
 … assistant text and edit rows …
@@ -110,3 +110,12 @@ Requires Bun for tests; the extension itself runs inside pi.
 ## License
 
 MIT
+
+## Regenerating the demo
+
+`docs/demo.png` is rendered from the real formatter, not drawn by hand:
+
+```bash
+bun scripts/render-demo.ts > /tmp/demo.html
+google-chrome --headless --hide-scrollbars --force-device-scale-factor=2 --window-size=1064,740 --screenshot=docs/demo.png file:///tmp/demo.html
+```
