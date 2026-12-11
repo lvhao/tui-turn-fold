@@ -2,47 +2,48 @@
 
 A [pi](https://pi.dev) extension that keeps the transcript quiet: progress lives in one line at the bottom, and each turn collapses into one Claude Code-style turn bar that starts as a stopwatch and settles into a ledger line. Details are one click (or `ctrl+o`) away.
 
-![tui-turn-fold in pi: a single settled turn bar above the answer, tool calls folded into one expandable row each](docs/demo.png)
+![tui-turn-fold expanded tool detail: a faint wrapped command above output on a dim rail, capped with a click-to-expand hint](docs/demo.png)
 
 ```text
 … assistant text and edit rows …
-✻ Deliberating… (5s) · Reading 1 file              ← the turn's one bar, live from its first step
+✻ Deliberating… (5s) ▸ · 1 command              ← the turn's one bar, live from its first step
 ⏺ 前两行是 alpha、beta。
-✻ Cogitated for 12s · Thought for 5s, Read session.ts · done 1:42 PM  ← the same bar, settled
+✻ Cogitated for 12s ▸ · Thought for 5s · Read session.ts · done 1:42 PM  ← the same bar, settled
 
 ✻ Deliberating… (12s · ↓ 202 tokens · thinking)   ← pinned above the editor
 > _
 ```
 
-Expanded bar (`ctrl+o` opens a ledger: one row per action, duration or failure on the right; click an arrow for detail):
+Expanded bar (`ctrl+o` opens a ledger: one row per action in the order it happened, a stable tag column, duration or failure on the right, and the header caret next to its status):
 
 ```text
-✻ Cogitated for 12s · Read session.ts · done 1:42 PM ▾
-  ⏺ Search(turn-fold-summary)                1s ▸
-  ⏺ Read(src/session.ts)                  120ms ▸
-  │ Let me check how the session state machine… ▸
+✻ Cogitated for 12s ▾ · Read session.ts · done 1:42 PM
+  ✻ Let me check how the session state machine…                         ▸
+  ⏺ Search  turn-fold-summary                                       1s ▸
+  ⏺ Read    src/session.ts                                       120ms ▸
 ```
 
-Thoughts sit on a quiet `│` rail, so they never read as tool calls. Failures flip the bullet and the status to the error tone (`failed`); interrupted calls read `interrupted`. With the read detail opened:
+Thoughts are dim `✻` rows, never tool bullets. Consecutive thinking blocks collapse into one `×N` row, and thinking and tools share a single timeline in the order they occurred. Thought detail hangs from a continuous `│` spine, capped at five lines; tool results render inline as styled Markdown, language-aware code, or diff. Chained shell commands show only their first clause in the row and the full command in the detail. Failures flip the bullet and the status to the error tone (`failed`); interrupted calls read `interrupted`. With the read detail opened:
 
 ```text
-  ⏺ Read(src/session.ts)                  120ms ▾
-    ⎿  Read 587 lines
-       12: import { TurnFoldSession } from "./session.ts";
+  ⏺ Read    src/session.ts                                       120ms ▾
+  │ import { TurnFoldSession } from "./session.ts";
 ```
 
 ## What it does
 
 - **One bar per turn, two tenses** — the bar above the answer appears at the turn's first assistant step and runs as a stopwatch (`✻ Deliberating… (5s)`); on settle the same line switches to the past (`✻ Cogitated for 12s · … · done 1:42 PM`). Nothing else is written to the scrollback.
-- **Orca's turn bar** — past-tense verb, turn duration, up to three ledger facts and the wall-clock finish time. While running, the bar names the work in present tense (`Reading 1 file`) and appends the latest call's target, so the clock and the work share one line. Aborted turns read `∷ Interrupted after 3s`.
+- **Orca's turn bar** — past-tense verb, turn duration, up to three ledger facts separated by centered dots, and the wall-clock finish time. While running, the bar counts folded actions (`✻ Deliberating… (5s) ▸ · 1 command`), so the clock, disclosure caret and work share one line. Aborted turns read `∷ Interrupted after 3s`.
 - **Name the call, not the count** — a lone call shows what it touched (`Read session.ts`, `Ran npm test`), and a failed one flips the verb (`Tried to read session.ts · 1 failed`). Several calls collapse into category counts (`searched for 1 pattern, read 1 file, listed 1 directory`).
-- **Thinking folded away** — pi's `Thinking...` placeholder is suppressed; the thinking itself is one row in the expanded bar (`ctrl+o` or click), capped to the newest 12 blocks, 40 lines per block and 300 characters per line, and the settled bar says `Thought for 4s`.
+- **Thinking folded away** — pi's `Thinking...` placeholder is suppressed; adjacent thinking blocks collapse into one `✻ … ×N` row in the expanded bar's timeline (`ctrl+o` or click). Detail is capped at the newest 12 blocks, 40 lines per block, 300 characters per line and five expanded lines; the settled bar says `Thought for 4s`.
+- **One timeline** — the expanded ledger keeps the order events happened: a tool between two thoughts stays between them, and consecutive thoughts become one row instead of a pile at the bottom.
 - **Compact tool rows** — known tools render as a single `⏺ Update(src/auth.ts)` row; edits and writes show Claude Code's `Added 1 line` header plus the numbered diff/content.
+- **Styled inline results** — expanding an action renders its output directly in the ledger: patches become diffs, code uses the source language, and other results use Markdown. The command is faint and wrapped, output sits on a dim rail aligned with the tool bullet, paths are not auto-linked, and long results show 24 lines with `… +N lines · click for all`. The row body toggles this detail; no extra hint or overlay.
 - **Persisted bars** — the bar is a custom session entry, so reopening the session keeps it and its expandable detail. The entry stores ids and previews, not copies of thinking text or tool output; expanding rehydrates the real result from the session messages. Nothing enters the LLM context.
 
 ## Behavior
 
-Exploration tools (`read`, `grep`, `find`, `ls`) and `bash` leave no rows of their own: the bar is their only trace during the turn, and it expands into a one-line-per-action ledger with the newest step first. Each row carries its duration (or `failed`/`interrupted`/`running…`), and a shell command no longer repeats the current directory. Clicking the bar or `ctrl+o` opens that list; clicking an action row's `▸` opens that action's real result or thinking, and `▾` closes it. Edits and writes keep compact rows with their diff, and unknown tools keep their own renderer. Folding is always on — the extension registers no slash command. Sessions that recorded a `compact` config still render compact; old `off` configs fall back to `smart`.
+Exploration tools (`read`, `grep`, `find`, `ls`) and `bash` leave no rows of their own: the bar is their only trace during the turn, and it expands into a one-line-per-action ledger in the order the actions happened. Each row carries its duration (or `failed`/`interrupted`/`running…`), a bare tool tag and argument in aligned columns, and a caret in a fixed right-hand column. The header's disclosure caret sits next to the status instead. Clicking the bar or `ctrl+o` opens that list; clicking an action row toggles its detail, where tool output is rendered directly as styled Markdown, code, or diff. Edits and writes keep compact rows with their diff, and unknown tools keep their own renderer. Folding is always on — the extension registers no slash command. Sessions that recorded a `compact` config still render compact; old `off` configs fall back to `smart`.
 
 ## Install
 
@@ -76,7 +77,7 @@ pi install ./tui-turn-fold
 
 | Key | Action |
 | --- | --- |
-| `ctrl+o` | Open / close the current turn's action list (newest step first). |
+| `ctrl+o` | Open / close the current turn's action list (in the order it happened). |
 | click the bar | Same as `ctrl+o`. |
 | click an action's `▸` | Open that action's real result or thinking; `▾` closes it. |
 

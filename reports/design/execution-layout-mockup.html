@@ -1,0 +1,292 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>tui-turn-fold · 执行态布局效果图</title>
+<style>
+  :root {
+    --bg: #101216;
+    --panel: #16181d;
+    --panel-2: #1b1e24;
+    --line: #2b2f37;
+    --ink: #e7e2d8;
+    --muted: #8e949e;
+    --faint: #5f6670;
+    --amber: #e6b450;
+    --green: #86b07f;
+    --red: #d97575;
+    --blue: #88a9c8;
+    --mono: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, "Liberation Mono", monospace;
+  }
+
+  * { box-sizing: border-box; }
+
+  body {
+    margin: 0;
+    padding: 40px 32px 64px;
+    background:
+      radial-gradient(900px 500px at 12% -10%, #1d1a15 0%, transparent 65%),
+      var(--bg);
+    color: var(--ink);
+    font-family: var(--mono);
+    font-size: 14px;
+    line-height: 1.55;
+  }
+
+  main { max-width: 1180px; margin: 0 auto; }
+
+  .page-head {
+    display: flex;
+    align-items: baseline;
+    justify-content: space-between;
+    gap: 24px;
+    margin-bottom: 30px;
+    padding-bottom: 14px;
+    border-bottom: 1px solid var(--line);
+  }
+
+  h1 { font-size: 20px; font-weight: 600; margin: 0; letter-spacing: 0.01em; }
+  .page-head .note { color: var(--muted); font-size: 12px; }
+  .page-head .note b { color: var(--amber); font-weight: 500; }
+
+  .frame { margin: 0 0 34px; }
+  .frame > figcaption {
+    color: var(--muted);
+    font-size: 12px;
+    margin: 0 0 10px;
+    display: flex;
+    align-items: center;
+    gap: 10px;
+  }
+  .frame > figcaption::before {
+    content: "";
+    width: 6px; height: 6px;
+    border-radius: 50%;
+    background: var(--amber);
+    box-shadow: 0 0 0 3px #e6b4501c;
+  }
+
+  .terminal {
+    background: var(--panel);
+    border: 1px solid var(--line);
+    border-radius: 6px;
+    padding: 18px 22px 20px;
+    overflow: hidden;
+  }
+
+  /* The one memorable device: a single timeline spine that owns every row. */
+  .spine {
+    position: relative;
+    margin-top: 14px;
+    padding-left: 26px;
+  }
+  .spine::before {
+    content: "";
+    position: absolute;
+    left: 7px; top: 4px; bottom: 4px;
+    border-left: 1px solid var(--line);
+  }
+
+  .row {
+    position: relative;
+    min-height: 27px;
+    display: flex;
+    align-items: baseline;
+    gap: 10px;
+    white-space: nowrap;
+  }
+  .row::before {
+    content: "";
+    position: absolute;
+    left: -23px; top: 11px;
+    width: 6px; height: 6px;
+    border-radius: 50%;
+    background: var(--faint);
+  }
+  .row.ok::before { background: var(--green); }
+  .row.fail::before { background: var(--red); }
+  .row.think::before { background: transparent; border: 1px solid var(--blue); width: 7px; height: 7px; left: -23.5px; top: 10.5px; }
+
+  .head {
+    display: flex;
+    align-items: baseline;
+    gap: 10px;
+    white-space: nowrap;
+  }
+  .head .verb { color: var(--ink); }
+  .head .meta { color: var(--muted); }
+  .head .fail { color: var(--red); }
+  .head .time { color: var(--faint); }
+
+  details { margin: 0; }
+  summary {
+    list-style: none;
+    display: flex;
+    align-items: baseline;
+    gap: 8px;
+    cursor: pointer;
+    color: var(--ink);
+  }
+  summary::-webkit-details-marker { display: none; }
+  summary::before {
+    content: "▸";
+    color: var(--amber);
+    display: inline-block;
+    width: 1ch;
+    flex: none;
+  }
+  details[open] > summary::before { content: "▾"; }
+  details[open].cmd > summary::before { color: var(--muted); }
+
+  .kind { color: var(--blue); }
+  .cmd .kind { color: var(--green); }
+  .cmd.fail .kind { color: var(--red); }
+  .command { color: var(--ink); overflow: hidden; text-overflow: ellipsis; }
+  .command em { color: var(--muted); font-style: normal; }
+
+  .thought { color: var(--muted); font-style: italic; }
+  .thought .tag { color: var(--blue); font-style: normal; }
+  .thought .count { color: var(--faint); font-style: normal; }
+
+  .detail {
+    margin: 6px 0 10px 26px;
+    padding: 8px 12px 9px;
+    border-left: 1px solid var(--line);
+    background: var(--panel-2);
+    color: var(--muted);
+    white-space: pre-wrap;
+  }
+  .detail .prompt { color: var(--green); }
+  .detail .err { color: var(--red); }
+  .detail .more { color: var(--amber); }
+
+  .inline-caret {
+    color: var(--amber);
+    margin-left: 2px;
+  }
+
+  .split {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 18px;
+  }
+  .split .terminal { min-width: 0; }
+  .split .row { font-size: 13px; }
+
+  .annot {
+    color: var(--faint);
+    font-size: 12px;
+    margin-top: 10px;
+    padding-left: 2px;
+  }
+  .annot b { color: var(--amber); font-weight: 500; }
+
+  @media (max-width: 900px) {
+    .split { grid-template-columns: 1fr; }
+    body { padding: 24px 16px 40px; }
+    .page-head { flex-direction: column; gap: 6px; }
+  }
+</style>
+</head>
+<body>
+<main>
+  <header class="page-head">
+    <h1>turn fold · 执行态布局</h1>
+    <div class="note">关键词：<b>caret 紧贴标签</b> · <b>思考与工具按时间交错</b> · <b>详情最多 5 行</b></div>
+  </header>
+
+  <figure class="frame">
+    <figcaption>1 · 折叠态：主折叠按钮紧跟状态，不再漂到行尾</figcaption>
+    <div class="terminal">
+      <div class="head">
+        <span class="verb">✻ 工作中 2m 37s</span>
+        <span class="inline-caret">▾</span>
+        <span class="meta">· 11 条命令</span>
+        <span class="fail">· 1 个失败</span>
+        <span class="time">· 2:23 PM</span>
+      </div>
+      <div class="annot">折叠后只留这一行；运行中的计数与失败数就地更新，不占一屏工具细节。</div>
+    </div>
+  </figure>
+
+  <figure class="frame">
+    <figcaption>2 · 展开态：一条时间线，推理与工具各占一行，按发生顺序交错</figcaption>
+    <div class="terminal">
+      <div class="head">
+        <span class="verb">✻ 工作中 2m 37s</span>
+        <span class="inline-caret">▾</span>
+        <span class="meta">· 11 条命令</span>
+        <span class="fail">· 1 个失败</span>
+      </div>
+
+      <div class="spine">
+        <div class="row think"><span class="thought"><span class="tag">✻ 推理</span>  先摸清模块边界，再决定改哪一层。</span></div>
+
+        <details class="cmd" open>
+          <summary><span class="kind">终端</span><span class="command">cd /repo &amp;&amp; wc -l src/*.ts test/*.ts bench/*.ts <em>… 3440</em></span></summary>
+          <div class="detail"><span class="prompt">$ </span>wc -l src/*.ts test/*.ts bench/*.ts
+ 606 src/format.ts
+ 307 src/index.ts
+ 469 src/session.ts
+ 605 test/session.test.ts
+<span class="more">… 还有 6 行</span></div>
+        </details>
+
+        <div class="row think"><span class="thought"><span class="tag">✻ 推理</span>  结构清楚了：format 负责布局，session 负责状态。</span></div>
+
+        <details class="cmd">
+          <summary><span class="kind">终端</span><span class="command">grep -n '^export' src/format.ts | head -40</span></summary>
+        </details>
+
+        <div class="row think"><span class="thought"><span class="tag">✻ 推理 ×2</span>  相邻两段思考合并为一行，不拆碎时间线。</span></div>
+
+        <details class="cmd fail">
+          <summary><span class="kind">终端</span><span class="command">git fetch origin main 2&gt;&amp;1 | tail -1 <em>… 失败</em></span></summary>
+        </details>
+
+        <div class="row think"><span class="thought"><span class="tag">✻ 推理</span>  远端分支不存在，改读本地 origin/main 的日志。</span></div>
+
+        <details class="cmd">
+          <summary><span class="kind">终端</span><span class="command">git log --oneline -4 origin/main</span></summary>
+        </details>
+
+        <div class="row think"><span class="thought"><span class="tag">✻ 推理</span>  基线确认，开始改布局。</span></div>
+      </div>
+      <div class="annot">推理不是末尾的统一摘要：它按发生时点插进工具之间；只有<b>连续的思考块</b>才合成 <b>×N</b>。</div>
+    </div>
+  </figure>
+
+  <figure class="frame">
+    <figcaption>3 · 工具详情：默认只展开前 5 行，其余收成一行提示</figcaption>
+    <div class="split">
+      <div class="terminal">
+        <details class="cmd" open>
+          <summary><span class="kind">终端</span><span class="command">find . -type f -not -path './node_modules/*' -not -path './.git/*'</span></summary>
+          <div class="detail"><span class="prompt">$ </span>find . -type f -not -path './node_modules/*'
+./README.md
+./package.json
+./src/format.ts
+./src/index.ts
+<span class="more">… 还有 9 行</span></div>
+        </details>
+        <div class="annot">5 行是硬上限；超出只显示 <b>… 还有 N 行</b>，点击这一行再展开全部。</div>
+      </div>
+
+      <div class="terminal">
+        <details class="cmd fail" open>
+          <summary><span class="kind">终端</span><span class="command">git fetch origin main 2&gt;&amp;1 | tail -1</span></summary>
+          <div class="detail"><span class="prompt">$ </span>git fetch origin main
+From https://github.com/example/repo
+ * branch            main       -&gt; FETCH_HEAD
+<span class="err">fatal: couldn't find remote ref main</span>
+<span class="err">error: fetch failed</span>
+<span class="more">… 还有 3 行</span></div>
+        </details>
+        <div class="annot">失败详情同样受 5 行约束；错误色只用在状态点与错误行，不铺满整块。</div>
+      </div>
+    </div>
+  </figure>
+</main>
+</body>
+</html>

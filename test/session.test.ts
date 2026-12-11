@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { formatActionRows, formatTurnLine, pastVerbFor, type Style } from "../src/format.ts";
+import { formatActionRows, formatTurnLine, pastVerbFor, type Style, type ViewEvent } from "../src/format.ts";
 import { TurnFoldSession } from "../src/session.ts";
 import type { FoldMode } from "../src/format.ts";
 
@@ -118,7 +118,7 @@ describe("turn fold session", () => {
     expect(view?.calls[0].preview).toBe("line1");
 
     const line = formatTurnLine(view!, style)!;
-    expect(line).toStartWith(`✻ ${pastVerbFor("id1")} for 4s · Thought for 4s, Read `);
+    expect(line).toStartWith(`✻ ${pastVerbFor("id1")} for 4s · Thought for 4s · Read `);
     expect(line).toContain("done ");
   });
 
@@ -446,6 +446,49 @@ describe("turn fold session", () => {
     expect(view.live).toBe(false);
     expect(view.calls).toHaveLength(1);
     expect(view.thoughts).toEqual(["look"]);
+  });
+
+  test("persists the interleaved timeline across reloads", () => {
+    const h = makeSession("smart");
+    h.session.startUserMessage();
+    h.session.startAssistantMessage(10);
+    h.session.updateAssistantMessage(10, [{ type: "thinking", thinking: "first" }]);
+    h.session.endAssistantMessage(10, [
+      { type: "thinking", thinking: "first" },
+      { type: "toolCall", id: "t1", name: "read", arguments: { path: "/repo/a.ts" } },
+    ]);
+    h.session.toolStart("t1", "read", { path: "/repo/a.ts" });
+    h.session.toolEnd("t1", "read", { content: [{ type: "text", text: "a" }] }, false, 10);
+    h.session.startAssistantMessage(11);
+    h.session.updateAssistantMessage(11, [{ type: "thinking", thinking: "second" }]);
+    h.session.endAssistantMessage(11, [{ type: "thinking", thinking: "second" }]);
+    h.entries.push(
+      { type: "message", message: { role: "assistant", timestamp: 10, content: [{ type: "thinking", thinking: "first" }] } },
+      { type: "message", message: { role: "assistant", timestamp: 11, content: [{ type: "thinking", thinking: "second" }] } },
+    );
+    h.session.settle(false);
+
+    const expected: ViewEvent[] = [
+      { type: "thought", index: 0 }, { type: "call", id: "t1" }, { type: "thought", index: 1 },
+    ];
+    const final = h.of("turn-fold-final")[0].data;
+    expect(final.events).toEqual(expected);
+
+    const resumed = new TurnFoldSession({
+      appendEntry: () => {},
+      getEntries: () => h.entries,
+      now: () => 2_000_000,
+      nextId: () => "x",
+      cwd: () => "/repo",
+      mode: "smart",
+    });
+    const view = resumed.resolve(final.id)!;
+    expect(view.events).toEqual(expected);
+    const labels = formatActionRows(view, style).map((row) => row.label);
+    expect(labels).toHaveLength(3);
+    expect(labels[0]).toContain("first");
+    expect(labels[1]).toContain("Read");
+    expect(labels[2]).toContain("second");
   });
 
   test("a turn with no assistant activity has no duration line", () => {

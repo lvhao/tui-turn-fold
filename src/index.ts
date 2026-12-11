@@ -1,11 +1,103 @@
-import { type ExtensionAPI, type ExtensionContext, type ToolRenderers } from "@earendil-works/pi-coding-agent";
-import { sliceByColumn, truncateToWidth, visibleWidth, type Component, type TuiMouseEvent } from "@earendil-works/pi-tui";
+import { type ExtensionAPI, type ExtensionContext, getMarkdownTheme, highlightCode, type ToolRenderers } from "@earendil-works/pi-coding-agent";
+import { Markdown, sliceByColumn, truncateToWidth, visibleWidth, type Component, type TuiMouseEvent } from "@earendil-works/pi-tui";
 import {
-  callLabel, formatActionRows, formatDuration, formatToolCall, formatToolResult, formatTurnLine, layoutRow,
+  callLabel, BULLET, formatActionRows, formatDuration, formatToolCall, formatToolResult, formatTurnLine, layoutRow,
   isFolded, isKnownTool, presentVerbFor, shouldSummarize, startsBlock,
-  type FoldMode, type SegmentView,
+  type FoldMode, type RichDetail, type SegmentView,
 } from "./format.ts";
 import { TurnFoldSession, type StatusInfo } from "./session.ts";
+
+/** Wrap an ANSI-bearing line without splitting escape sequences. */
+function wrapStyled(line: string, width: number, firstIndent: string, nextIndent: string): string[] {
+  if (visibleWidth(firstIndent + line) <= width) return [firstIndent + line];
+  const out: string[] = [];
+  let rest = line, indent = firstIndent;
+  while (visibleWidth(indent + rest) > width) {
+    const take = width - visibleWidth(indent);
+    if (take <= 1) break;
+    out.push(indent + truncateToWidth(rest, take, ""));
+    rest = sliceByColumn(rest, take, visibleWidth(rest));
+    indent = nextIndent;
+  }
+  if (rest) out.push(indent + rest);
+  return out;
+}
+
+type RichSegment = { text: string; first: string; next: string };
+type RichRenderer = {
+  render(rich: RichDetail, width: number): string[] | undefined;
+  expand(): boolean;
+  reset(): void;
+};
+
+const faint = (text: string): string => `\u001b[2m${text}\u001b[22m`;
+const unlink = (line: string): string => line.replace(/\u001b\]8;;[^\u0007\u001b]*(?:\u0007|\u001b\\)/g, "");
+const MAX_RICH_LINES = 24;
+
+/** Markdown component and highlighted code reused while a detail stays open. */
+function markdownRenderer(theme: any): RichRenderer {
+  let component: Markdown | undefined;
+  let segments: RichSegment[] | undefined;
+  let source = "";
+  let expanded = false;
+  let hasMore = false;
+  return {
+    render(rich, width) {
+      try {
+        const dim = (text: string) => faint(theme.fg("dim", text));
+        if (source !== rich.markdown) {
+          source = rich.markdown;
+          segments = undefined;
+          expanded = false;
+          hasMore = false;
+          component = undefined;
+        }
+        if (rich.source === "markdown") {
+          if (!component) {
+            component = new Markdown(rich.markdown, 1, 0, getMarkdownTheme());
+          }
+          return [...component.render(Math.max(8, width - 4))]
+            .map((line) => `${" ".repeat(visibleWidth(BULLET) + 1)}${theme.fg("dim", "│")} ${line}`)
+            .map((line) => unlink(sliceByColumn(line, 0, width)));
+        }
+        if (!segments) {
+          const lines = rich.markdown.split("\n");
+          const start = lines.findIndex((line) => line.startsWith("````"));
+          if (start < 0) return undefined;
+          const end = lines.findIndex((line, index) => index > start && line.startsWith("````"));
+          const lang = lines[start]!.slice(4);
+          const code = lines.slice(start + 1, end < 0 ? undefined : end).join("\n");
+          const prefix = lines.slice(0, start);
+          const suffix = end < 0 ? [] : lines.slice(end + 1);
+          segments = [
+            ...prefix.map((text) => ({ text: dim(text), first: "", next: "  " })),
+            { text: "", first: "", next: "" },
+            ...highlightCode(code, lang).map((text) => ({ text, first: "  ", next: "  " })),
+            ...suffix.map((text) => ({ text: dim(text), first: "", next: "  " })),
+          ];
+        }
+        const rail = `${theme.fg("dim", "│")} `;
+        const pad = " ".repeat(visibleWidth(BULLET) + 1);
+        const full = segments.flatMap((segment) =>
+          wrapStyled(segment.text, width, `${pad}${rail}${segment.first}`, `${pad}${rail}${segment.next}`));
+        hasMore = full.length > MAX_RICH_LINES;
+        const shown = expanded || !hasMore ? full : [
+          ...full.slice(0, MAX_RICH_LINES),
+          `${pad}${rail}${dim(`… +${full.length - MAX_RICH_LINES} lines · click for all`)}`,
+        ];
+        return shown.map((line) => unlink(sliceByColumn(line, 0, width)));
+      } catch {
+        return undefined;
+      }
+    },
+    expand() {
+      if (!hasMore || expanded) return false;
+      expanded = true;
+      return true;
+    },
+    reset() { expanded = false; },
+  };
+}
 
 const FRAMES = process.env.TERM === "xterm-ghostty" ? ["·", "✢", "✳", "✶", "✻", "✻"] : ["·", "✢", "✳", "✶", "✻", "✽"];
 const FRAME_MS = 80, STATUS_MS = 500;
@@ -60,28 +152,43 @@ function formatStatus(info: StatusInfo, columns: number, now: number): string {
 const expandable = (v?: SegmentView): v is SegmentView =>
   Boolean(v && (v.thoughts.length > 0 || v.calls.some(isFolded) || v.running.some(isFolded)));
 
+type Row = {
+  text: string; meta?: string; arrow?: string;
+  onClick?: (x?: number, width?: number) => void;
+  /** Multi-line detail rendered in place; header rows use `text` + `layoutRow`. */
+  lines?: (width: number) => string[] | undefined;
+};
+
 /**
  * Each row carries its own click target: clicking the header opens the fold, clicking an
- * action row opens that action's detail. The right-hand arrow is the affordance.
+ * action row opens that action's detail. A detail can be several styled lines tall.
  */
-function clickableRows(getRows: () => { text: string; meta?: string; arrow?: string; onClick?: () => void }[]): Component {
-  let cache: { width: number; key: string; lines: string[] } | undefined;
+function clickableRows(getRows: () => Row[]): Component {
+  let cache: { width: number; key: string; lines: string[]; hitRows: number[] } | undefined;
   return {
     render(width: number): string[] {
       const rows = getRows();
-      const key = rows.map((r) => `${r.text}\u0000${r.meta ?? ""}\u0000${r.arrow ?? ""}`).join("\u0001");
+      const key = rows.map((r) => `${r.text}\u0000${r.meta ?? ""}\u0000${r.arrow ?? ""}${r.lines ? "\u0002" : ""}`).join("\u0001");
       if (cache && cache.width === width && cache.key === key) return cache.lines;
-      // layoutRow owns the width budget so the fold rows and the tests share one invariant.
-      const rendered = rows.map(({ text, meta, arrow }) => layoutRow(text, meta, arrow, width));
-      cache = { width, key, lines: rendered };
-      return rendered;
+      const lines: string[] = [], hitRows: number[] = [];
+      rows.forEach((row, index) => {
+        const parts = row.lines?.(width) ?? [layoutRow(row.text, row.meta, row.arrow, width)];
+        for (const line of parts) {
+          lines.push(sliceByColumn(line, 0, width));
+          hitRows.push(index);
+        }
+      });
+      cache = { width, key, lines, hitRows };
+      return lines;
     },
     invalidate(): void { cache = undefined; },
     handleMouse(ev: TuiMouseEvent) {
       if (ev.type !== "click" || ev.button !== "left") return undefined;
-      const onClick = getRows()[ev.y]?.onClick;
+      const rowIndex = cache?.hitRows[ev.y];
+      if (rowIndex === undefined) return undefined;
+      const onClick = getRows()[rowIndex]?.onClick;
       if (!onClick) return undefined;
-      onClick();
+      onClick(ev.x, cache?.width);
       cache = undefined;
       return { handled: true, render: true };
     },
@@ -97,6 +204,7 @@ export function foldEntry(o: {
   resolve: (id: string) => SegmentView | undefined; expandedIds: Set<string>;
   visible?: (view: SegmentView | undefined) => boolean;
   head: (view: SegmentView | undefined, open: boolean, canOpen: boolean) => string | undefined;
+  renderRich?: RichRenderer;
 }): Component | undefined {
   let open = o.expanded || o.expandedIds.has(o.key);
   // Detail state lives on the action's stable key: a tool call id or a thought's index.
@@ -104,15 +212,18 @@ export function foldEntry(o: {
   // whatever row happens to land on that number next.
   const detailIds = new Set<string>();
   const can = (v?: SegmentView): v is SegmentView => Boolean(v && (!o.togglable || expandable(v)));
-  const buildRows = (): { text: string; meta?: string; arrow?: string; onClick?: () => void }[] => {
+  const buildRows = (): Row[] => {
     const view = o.resolve(o.id);
     if (!view || (o.visible && !o.visible(view))) return [];
     const ok = can(view);
     const first = o.head(view, ok && open, ok);
-    const rows: { text: string; meta?: string; arrow?: string; onClick?: () => void }[] = [];
+    const rows: Row[] = [];
     if (first) {
       rows.push({
         text: first,
+        // The header owns its disclosure caret: it is part of the status label,
+        // so the click target and the caret stay together on narrow terminals.
+        arrow: undefined,
         onClick: () => {
           if (!can(o.resolve(o.id))) return;
           open = !open;
@@ -131,9 +242,25 @@ export function foldEntry(o: {
         onClick: () => {
           if (!action.hasDetail) return;
           if (detailOpen) detailIds.delete(action.key); else detailIds.add(action.key);
+          if (!detailOpen) o.renderRich?.reset();
         },
       });
-      if (detailOpen) for (const line of action.detail) rows.push({ text: line });
+      if (detailOpen) {
+        const rich = action.hasRich ? action.richDetail : undefined;
+        if (rich && o.renderRich) {
+          rows.push({
+            text: `rich:${action.key}:${rich.source}:${rich.markdown.length}:${rich.markdown.slice(0, 64)}`,
+            // Clicking rendered output expands a capped detail; clicking again closes it.
+            onClick: () => {
+              if (o.renderRich?.expand()) return;
+              detailIds.delete(action.key);
+            },
+            lines: (width) => o.renderRich!.render(rich, width) ?? action.detail.map((line) => layoutRow(line, undefined, undefined, width)),
+          });
+        } else {
+          for (const line of action.detail) rows.push({ text: line });
+        }
+      }
     });
     return rows;
   };
@@ -170,6 +297,10 @@ export default function turnFold(pi: ExtensionAPI): void {
   let ctx: ExtensionContext | undefined;
   let timer: ReturnType<typeof setInterval> | undefined;
   let lastStatus: string | undefined;
+  // Session-bound ctx getters throw after newSession/fork/switch/reload. Entry components can
+  // outlive that teardown, so keep cwd as plain data captured while the ctx is still fresh.
+  let cwdValue = "";
+  const cwd = (): string => cwdValue;
   const expandedIds = new Set<string>();
 
   const setWorking = (target: ExtensionContext | undefined, text: string | undefined): void => {
@@ -200,14 +331,16 @@ export default function turnFold(pi: ExtensionAPI): void {
   };
 
   const resolve = (id: string) => session?.resolve(id);
-  const cwd = (): string => ctx?.sessionManager?.getCwd?.() ?? ctx?.cwd ?? "";
 
   pi.on("session_start", (_event: unknown, nextCtx: ExtensionContext) => {
     stopTimer(nextCtx);
+    cwdValue = nextCtx.sessionManager.getCwd?.() ?? nextCtx.cwd ?? "";
     expandedIds.clear();
     mode = readMode(nextCtx.sessionManager.getEntries());
     session = new TurnFoldSession({
-      appendEntry: (customType, data) => pi.appendEntry(customType, data),
+      appendEntry: (customType, data) => {
+        try { pi.appendEntry(customType, data); } catch { /* A replaced runtime cannot append. */ }
+      },
       getEntries: () => nextCtx.sessionManager.getEntries(),
       now: () => Date.now(),
       nextId: () => `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`,
@@ -264,12 +397,13 @@ export default function turnFold(pi: ExtensionAPI): void {
     if (!id) return undefined;
     return foldEntry({
       id, key: `summary:${id}`, theme, resolve, cwd, expanded: options.expanded, expandedIds, togglable: true,
+      renderRich: markdownRenderer(theme),
       // One bar per turn: present tense while it runs, past tense once it settles.
       head: (view, open, canOpen) => {
         if (!view) return undefined;
-        const line = formatTurnLine(view, theme);
-        if (!line || !canOpen) return line;
-        return `${line} ${theme.fg("dim", open ? "▾" : "▸")}`;
+        // The caret belongs right after the status, not at the far end of the bar.
+        const caret = canOpen ? theme.fg("dim", open ? "▾" : "▸") : "";
+        return formatTurnLine(view, theme, caret);
       },
     });
   });

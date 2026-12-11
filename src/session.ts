@@ -4,7 +4,7 @@
  */
 import {
   callLabel, isFolded, resultPreview, shortLabel, shouldSummarize, turnStats,
-  type Call, type FoldMode, type RunningTool, type SegmentView,
+  type Call, type FoldMode, type RunningTool, type SegmentView, type ViewEvent,
 } from "./format.ts";
 
 export type StatusInfo = {
@@ -27,7 +27,7 @@ export type SessionDeps = {
 type LiveTool = RunningTool & { startedAt: number; args?: unknown };
 type Turn = {
   id: string; startedAt: number; mode: FoldMode; closed: boolean; finished: boolean; hadActivity: boolean; view?: SegmentView;
-  calls: Call[]; running: Map<string, LiveTool>; pending: Set<string>; done: Set<string>; thoughts: string[]; msgs: number[];
+  calls: Call[]; running: Map<string, LiveTool>; pending: Set<string>; done: Set<string>; thoughts: string[]; events: ViewEvent[]; msgs: number[];
   thinkingMs: number; thinkingFrom?: number; thinkingEndedAt?: number; msgTs?: number; outputTokens: number;
   blockCount: number; tail: number; lastText?: string; summaryPlaced: boolean; endedAt?: number; aborted: boolean;
 };
@@ -50,7 +50,7 @@ const needsPayload = (v: SegmentView): boolean =>
 const persistedView = (v: SegmentView) => ({
   // Tool arguments and results stay in the session messages; the entry only keeps the ids and previews.
   calls: v.calls.map(({ name, label, ms, error, interrupted, preview, folded, id }) => ({ name, label, ms, error, interrupted, preview, folded, id })),
-  thinkingMs: v.thinkingMs, durationMs: v.durationMs,
+  thinkingMs: v.thinkingMs, durationMs: v.durationMs, events: v.events,
 });
 
 /** True once the turn has something the fold would show. */
@@ -82,6 +82,7 @@ function normalizeFinal(d: any): SegmentView {
     live: legacy, thinkingActive: legacy && Boolean(d?.thinkingActive), thinkingSegmentMs: num(d?.thinkingSegmentMs),
     running: legacy ? running.map((c) => ({ name: String(c.name ?? "tool"), label: String(c.label ?? ""), folded: true })) : [],
     summary: typeof d?.summary === "string" ? d.summary : undefined, settled: true,
+    events: Array.isArray(d?.events) ? d.events : undefined,
     endedAt: typeof d?.endedAt === "number" ? d.endedAt : undefined, aborted: Boolean(d?.aborted),
   };
 }
@@ -160,10 +161,12 @@ export class TurnFoldSession {
     const turn = this.turnOf(id, parentId), now = this.deps.now();
     if (turn.finished) return;
     this.closeThinking(turn);
+    turn.tail = 0;
     turn.pending.delete(id);
     turn.done.delete(id);
+    if (!turn.events.some((e) => e.type === "call" && e.id === id)) turn.events.push({ type: "call", id });
     turn.running.set(id, {
-      name, label: shortLabel(name, callLabel(name, args), this.cwd), args,
+      id, name, label: shortLabel(name, callLabel(name, args), this.cwd), args,
       folded: shouldSummarize(name, turn.mode), startedAt: now,
     });
     this.turnByTool.set(id, turn);
@@ -358,7 +361,7 @@ export class TurnFoldSession {
       this.learn(turn, last, true);
       return true;
     }
-    if (content.length < turn.blockCount) { turn.blockCount = 0; turn.thoughts = []; }
+    if (content.length < turn.blockCount) { turn.blockCount = 0; turn.thoughts = []; turn.events = turn.events.filter((e) => e.type === "call"); }
     else if (turn.blockCount > 0 && thought(content[turn.blockCount - 1])) this.learn(turn, content[turn.blockCount - 1], true);
     turn.tail = 0;
     turn.lastText = undefined;
@@ -379,17 +382,26 @@ export class TurnFoldSession {
     if (isLast) {
       turn.lastText = text;
       // The last block is re-learned on every streaming update: replace it, don't append.
-      if (turn.tail > 0) { turn.thoughts.pop(); turn.tail = 0; }
+      if (turn.tail > 0) {
+        turn.thoughts.pop();
+        // A tool may have landed after the streamed tail; don't eat its event.
+        if (turn.events.at(-1)?.type === "thought") turn.events.pop();
+        turn.tail = 0;
+      }
     }
     const body = text.trim();
-    if (body) { turn.thoughts.push(body); turn.tail = isLast ? 1 : 0; }
+    if (body) {
+      turn.events.push({ type: "thought", index: turn.thoughts.length });
+      turn.thoughts.push(body);
+      turn.tail = isLast ? 1 : 0;
+    }
   }
 
   private createTurn(): Turn {
     const now = this.deps.now();
     const turn: Turn = {
       id: this.deps.nextId(), startedAt: now, mode: this.mode, calls: [], running: new Map(), pending: new Set(), done: new Set(),
-      thoughts: [], msgs: [], thinkingMs: 0, outputTokens: 0, blockCount: 0, tail: 0,
+      thoughts: [], events: [], msgs: [], thinkingMs: 0, outputTokens: 0, blockCount: 0, tail: 0,
       closed: false, finished: false, hadActivity: false, summaryPlaced: false, aborted: false,
     };
     this.turns.push(turn);
@@ -457,9 +469,10 @@ export class TurnFoldSession {
     const next: SegmentView = {
       id: turn.id,
       calls: live ? turn.calls : [...turn.calls], thoughts: live ? turn.thoughts : [...turn.thoughts],
+      events: live ? turn.events : [...turn.events],
       thinkingMs: turn.thinkingMs + active, durationMs: Math.max(0, at - turn.startedAt),
       live: fold, thinkingActive: fold && turn.thinkingFrom !== undefined, thinkingSegmentMs: active,
-      running: fold ? running.map(({ name, label, folded }) => ({ name, label, folded })) : [], settled: false,
+      running: fold ? running.map(({ id, name, label, folded }) => ({ id, name, label, folded })) : [], settled: false,
       endedAt: live ? undefined : turn.endedAt, aborted: turn.aborted,
     };
     if (!live) return next;

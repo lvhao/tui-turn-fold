@@ -2,9 +2,12 @@
  * Tool catalog and pure memoized formatters for tui-turn-fold.
  */
 import { stripTerminalSequences, truncateToWidth, visibleWidth } from "@earendil-works/pi-tui";
+import { getLanguageFromPath } from "@earendil-works/pi-coding-agent";
 export type FoldMode = "smart" | "compact" | "off";
 export type Kind = "edit" | "search" | "read" | "list" | "mcp" | "agent" | "other" | "bash";
-export type RunningTool = { name: string; label: string; folded?: boolean };
+/** One action on the turn's timeline: a thinking block or a tool call. */
+export type ViewEvent = { type: "thought"; index: number } | { type: "call"; id: string };
+export type RunningTool = { id?: string; name: string; label: string; folded?: boolean };
 export type Call = RunningTool & { id?: string; ms?: number; error?: boolean; interrupted?: boolean; preview?: string; args?: any; result?: any };
 export type TurnStats = { updated: number; commands: number; read: number; searches: number; listed: number; failed: number };
 export type SegmentView = {
@@ -12,6 +15,8 @@ export type SegmentView = {
   id?: string;
   calls: Call[]; thoughts: string[]; thinkingMs: number; durationMs: number;
   live: boolean; thinkingActive: boolean; thinkingSegmentMs: number; running: RunningTool[]; summary?: string;
+  /** Chronological actions; absent on legacy views, which fall back to a grouped order. */
+  events?: ViewEvent[];
   /** True once the turn has settled; the bar switches from present to past tense. */
   settled?: boolean;
   /** Settle wall-clock, for the `done 1:42 PM` tail. */
@@ -72,6 +77,23 @@ const ANSI = /\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)/g;
 const PAD = "     ";
 /** Claude Code's result marker, indented under a `⏺` row. */
 const foldPrefix = (s: Style): string => `  ${s.fg("dim", "⎿ \u00a0")}`;
+/** The expanded ledger's tool column: aligned names, a two-space gutter, then the argument. */
+const TAG_MIN = 4, TAG_MAX = 10;
+/** Shell labels longer than this move their command into the row's detail. */
+const BASH_PREVIEW = 64;
+/** Details hang from the same column as the action bullet, so the eye can follow one step. */
+const detailSpine = (s: Style): string => `  ${s.fg("dim", "│ ")}`;
+const tagCell = (name: string, width: number, s: Style): string => {
+  const label = displayName(name);
+  const text = visibleWidth(label) > width ? truncateToWidth(label, width, "…") : label;
+  return `${s.bold(text)}${" ".repeat(Math.max(0, width - visibleWidth(text)))}`;
+};
+/** Strip the compact row's `⎿` gutter so detail can hang from the ledger spine instead. */
+const stripFoldGutter = (line: string): string => {
+  const clean = cleanLine(line);
+  return clean.startsWith("⎿") ? clean.slice(1).trimStart() : clean;
+};
+const ledgerDetail = (line: string, s: Style): string => `${detailSpine(s)}${stripFoldGutter(line)}`;
 const qty = (n: number, one: string, many = `${one}s`, fmt: (s: string) => string = (s) => s): string =>
   `${fmt(String(n))} ${n === 1 ? one : many}`;
 
@@ -93,6 +115,14 @@ const shellLabel = (label: string, cwd: string): string => {
   const dir = cd[1] ?? cd[2] ?? cd[3];
   return dir === cwd || dir === `${cwd}/` ? label.slice(cd[0].length) : label;
 };
+/** First command of a chain, clipped at a word; the full line is kept for the row's detail. */
+function bashPreview(label: string): { text: string; clipped: boolean } {
+  const chain = label.indexOf("&&");
+  const head = (chain >= 0 ? label.slice(0, chain) : label).trimEnd();
+  const clipped = visibleWidth(head) > BASH_PREVIEW ? truncateToWidth(head, BASH_PREVIEW, "…") : head;
+  const text = chain >= 0 && !clipped.endsWith("…") ? `${clipped} …` : clipped;
+  return { text, clipped: chain >= 0 || text !== label };
+}
 export const shortLabel = (name: string, label: string, cwd: string): string => {
   const k = kindOf(name);
   if (k === "read" || k === "edit" || k === "list") return shortPath(label, cwd);
@@ -254,6 +284,9 @@ const clipThought = (text: string): string =>
 const thoughtHead = (thought: string): string => clipThought(cleanLine(thought.split(/\r?\n/, 1)[0] ?? "")) || "Thought";
 const thoughtKey = (thoughts: readonly string[]): string =>
   thoughts.slice(-MAX_THOUGHTS).map(thoughtHead).join("\u0000");
+/** Streaming thoughts gain detail lines without changing their first line or count. */
+const thoughtDetailKey = (thoughts: readonly string[]): number =>
+  thoughts.filter((t) => t.includes("\n")).length;
 
 /** `view()` rebuilds running rows every frame, so compare what the ledger actually shows. */
 const runningKey = (running: readonly RunningTool[]): string =>
@@ -262,7 +295,7 @@ const runningKey = (running: readonly RunningTool[]): string =>
 const rowDeps = (v: SegmentView, s: Style, cwd: string): unknown[] => [
   s, cwd, v.thinkingActive, v.stats,
   v.calls, v.calls.length, v.calls.at(-1),
-  v.thoughts.length, thoughtKey(v.thoughts), runningKey(v.running),
+  v.thoughts.length, thoughtKey(v.thoughts), thoughtDetailKey(v.thoughts), runningKey(v.running), v.events,
 ];
 
 export const formatToolCall = (name: string, label: string, cwd: string, style: Style, failed = false): string => {
@@ -271,7 +304,6 @@ export const formatToolCall = (name: string, label: string, cwd: string, style: 
 };
 
 const DOT = " · ";
-const clip = (text: string, max: number): string => (text.length > max ? `${text.slice(0, max - 1)}…` : text);
 
 /**
  * One bar per turn: present tense while it runs, past tense once it settles.
@@ -279,7 +311,7 @@ const clip = (text: string, max: number): string => (text.length > max ? `${text
  */
 const barMemo = new WeakMap<object, Memo<string | undefined>>();
 
-const barDeps = (v: SegmentView, s: Style): unknown[] => {
+const barDeps = (v: SegmentView, s: Style, caret: string): unknown[] => {
   const live = v.settled !== true;
   return [
     s, v.id, v.summary, v.settled, v.aborted, v.endedAt, v.stats,
@@ -287,16 +319,16 @@ const barDeps = (v: SegmentView, s: Style): unknown[] => {
     live ? formatDuration(Math.max(1000, v.durationMs)) : v.durationMs,
     v.thinkingMs > 0 || v.thoughts.length > 0,
     live ? formatDuration(Math.max(1000, v.thinkingMs)) : v.thinkingMs,
-    v.calls, v.calls.length, v.calls.at(-1), v.thoughts.length, runningKey(v.running),
+    v.calls, v.calls.length, v.calls.at(-1), v.thoughts.length, runningKey(v.running), caret,
   ];
 };
 
-export function formatTurnLine(view: SegmentView, style: Style): string | undefined {
-  return memo(barMemo, view, barDeps(view, style), () => buildTurnLine(view, style));
+export function formatTurnLine(view: SegmentView, style: Style, caret = ""): string | undefined {
+  return memo(barMemo, view, barDeps(view, style, caret), () => buildTurnLine(view, style, caret));
 }
 
-function buildTurnLine(view: SegmentView, style: Style): string | undefined {
-  if (view.summary) return view.summary;
+function buildTurnLine(view: SegmentView, style: Style, caret: string): string | undefined {
+  if (view.summary) return caret ? `${view.summary} ${caret}` : view.summary;
   const live = view.settled !== true;
   const id = view.id ?? String(view.durationMs);
   const dur = formatDuration(Math.max(live ? 1000 : 0, view.durationMs));
@@ -307,25 +339,23 @@ function buildTurnLine(view: SegmentView, style: Style): string | undefined {
     const thought = formatThinking(view, style);
     if (thought) parts.push(thought);
   }
-  let counts = summaryParts(view, live, style);
+  // A live turn is a stopwatch plus a command tally, like Orca's execution header.
+  let counts = live
+    ? (() => { const n = [...view.calls, ...view.running].filter(isFolded).length; return n ? [qty(n, "command", undefined, style.bold)] : []; })()
+    : summaryParts(view, live, style);
   if (!counts.length && view.stats) {
     counts = STAT_SPECS.filter(([k]) => view.stats![k] > 0).slice(0, 3).map(([k, fmt]) => fmt(view.stats![k]));
   }
   if (!parts.length && counts.length) counts = [counts[0][0].toUpperCase() + counts[0].slice(1), ...counts.slice(1)];
   parts.push(...counts.slice(0, Math.max(0, 3 - parts.length)));
-  if (live) {
-    // A lone running call already named itself; only counts need the latest label as context.
-    const single = [...view.calls, ...view.running].filter(isFolded).length === 1;
-    const running = single ? undefined : view.running.filter(isFolded).at(-1);
-    if (running?.label) parts.push(clip(running.label, 48));
-  }
   const head = live
     ? `${style.fg("accent", "✻")} ${style.fg("accent", `${presentVerbFor(id)}… (${dur})`)}`
     : view.aborted
       ? `${dim("∷")} ${dim(`Interrupted after ${dur}`)}`
       : `${dim("✻")} ${dim(`${pastVerbFor(id)} for ${dur}`)}`;
-  let line = head;
-  const body = parts.join(", ");
+  // The disclosure caret belongs to the status label, not to a distant right-hand column.
+  let line = caret ? `${head} ${caret}` : head;
+  const body = parts.join(" · ");
   if (body) line += DOT + dim(body);
   if (failed) line += DOT + style.fg("error", `${failed} failed`);
   if (!live && !view.aborted && view.endedAt !== undefined) line += DOT + dim(`done ${formatClock(view.endedAt)}`);
@@ -377,13 +407,22 @@ export function layoutRow(text: string, meta: string | undefined, arrow: string 
     showScan = w - scanW - (arrowText ? 1 : 0) - arrowW >= 1;
   }
   if (!showScan) { scan = ""; scanW = 0; }
-  // The scan column and the arrow are separated by exactly one cell, like the README example.
-  const gap = showScan && arrowText ? 1 : 0;
-  const base = truncateToWidth(text, Math.max(1, w - scanW - gap - arrowW), "…");
+  // The scan column and the arrow are separated by exactly one cell, like the README example;
+  // a row without a scan column still keeps one cell of air before its caret.
+  const gap = arrowText ? 1 : 0;
+  // Zero columns are allowed when the caret itself fills the row (width 2); `truncateToWidth`
+  // then returns an empty string instead of an ellipsis that would overflow the line.
+  const base = truncateToWidth(text, Math.max(0, w - scanW - gap - arrowW), "…");
   const pad = Math.max(0, w - visibleWidth(base) - scanW - gap - arrowW);
   return `${base}${" ".repeat(pad)}${scan}${" ".repeat(gap)}${arrowText}`;
 }
 
+export interface RichDetail {
+  /** Markdown source, including fenced code or diff blocks. */
+  markdown: string;
+  /** How the source was rendered; useful for tests and future view options. */
+  source: "diff" | "code" | "markdown";
+}
 export interface ActionRow {
   /**
    * Stable identity for the interaction state: a tool call id, or a thought's index in the
@@ -398,6 +437,10 @@ export interface ActionRow {
   hasDetail: boolean;
   /** Detail lines, built on first read; empty when the row has nothing to open. */
   readonly detail: string[];
+  /** Rich tool result, built on first read; absent for thoughts. */
+  readonly richDetail?: RichDetail;
+  /** Whether a rich result exists, without building it. */
+  hasRich: boolean;
 }
 
 const actionMemo = new WeakMap<object, Memo<ActionRow[]>>();
@@ -407,8 +450,11 @@ const callDetailMemo = new WeakMap<object, Memo<string[]>>();
  * A row whose detail is built on first read. Keeping the getter means callers still see an
  * array, while a collapsed ledger never pays for tool output nobody asked to see.
  */
-function actionRow(key: string, label: string, meta: string | undefined, build?: () => string[], cache = true): ActionRow {
-  const row = { key, label, meta, hasDetail: build !== undefined } as ActionRow;
+function actionRow(
+  key: string, label: string, meta: string | undefined, build?: () => string[], cache = true,
+  buildRich?: () => RichDetail | undefined,
+): ActionRow {
+  const row = { key, label, meta, hasDetail: build !== undefined, hasRich: buildRich !== undefined } as ActionRow;
   let cached: string[] | undefined;
   Object.defineProperty(row, "detail", {
     enumerable: true,
@@ -420,13 +466,22 @@ function actionRow(key: string, label: string, meta: string | undefined, build?:
       return out;
     },
   });
+  let rich: RichDetail | undefined;
+  Object.defineProperty(row, "richDetail", {
+    enumerable: true,
+    get: () => (buildRich ? (rich ??= buildRich()) : undefined),
+  });
   return row;
 }
 
 /** Tool output is immutable once a call settles, so identity-keyed reuse is safe. */
-const callDetail = (c: Call, style: Style, cwd: string): string[] =>
-  memo(callDetailMemo, c, [c.ms, c.error, c.interrupted, c.preview, c.args, c.result, style, cwd], () =>
-    expandedCallRows(c, true, style, cwd).slice(1));
+const callDetail = (c: Call, style: Style, cwd: string, command: boolean): string[] =>
+  memo(callDetailMemo, c, [c.ms, c.error, c.interrupted, c.preview, c.args, c.result, c.label, style, cwd, command], () => {
+    const out = expandedCallRows(c, true, style, cwd).slice(1).map((line) => ledgerDetail(line, style));
+    // A clipped shell label keeps its full command at the top of the detail.
+    if (command) out.unshift(`${detailSpine(style)}${style.fg("dim", "$ ")}${cleanLine(shortLabel(c.name, c.label, cwd))}`);
+    return out;
+  });
 
 /** A live thought keeps streaming, so its detail is rebuilt on each read and stays current. */
 function thoughtDetail(thoughts: readonly string[], index: number, style: Style): string[] {
@@ -434,13 +489,105 @@ function thoughtDetail(thoughts: readonly string[], index: number, style: Style)
   // The label already shows the first line; detail starts at the second and keeps the rail.
   const detail = raw.slice(1, MAX_THOUGHT_LINES).map((line) => {
     const text = cleanLine(line);
-    return text ? `  ${style.fg("dim", `│ ${style.italic(clipThought(text))}`)}` : "";
+    return text ? `${detailSpine(style)}${style.italic(clipThought(text))}` : "";
   });
   if (raw.length > MAX_THOUGHT_LINES) {
-    detail.push(`  ${style.fg("dim", `│ … +${raw.length - MAX_THOUGHT_LINES} lines`)}`);
+    detail.push(`${detailSpine(style)}${style.fg("dim", `… +${raw.length - MAX_THOUGHT_LINES} lines`)}`);
   }
   return detail;
 }
+
+const MAX_DETAIL_LINES = 5;
+/** Expanded details stop after five lines; the tail is summarized in place. */
+const cappedDetail = (lines: string[], s: Style): string[] =>
+  lines.length <= MAX_DETAIL_LINES
+    ? lines
+    : [...lines.slice(0, MAX_DETAIL_LINES), `${detailSpine(s)}${s.fg("dim", `… +${lines.length - MAX_DETAIL_LINES} lines`)}`];
+
+const MAX_RICH_CHARS = 40_000;
+const FENCE = "````";
+
+const asRecord = (value: unknown): Record<string, unknown> | undefined =>
+  value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : undefined;
+
+/** Pull the human-readable part out of Pi's many tool result shapes. */
+function richText(value: unknown, depth = 0): string {
+  if (value == null) return "";
+  if (typeof value === "string") return stripTerminalSequences(value);
+  if (depth > 3) return "";
+  if (Array.isArray(value)) return value.map((part) => richText(part, depth + 1)).filter(Boolean).join("\n");
+  const obj = asRecord(value);
+  if (obj) {
+    if (obj.type === "image" || obj.type === "image_url") return "";
+    for (const key of ["content", "output", "stdout", "text", "message", "result"]) {
+      const found = richText(obj[key], depth + 1);
+      if (found) return found;
+    }
+  }
+  const json = JSON.stringify(value, null, 2) ?? "";
+  return json.length > MAX_RICH_CHARS ? `${json.slice(0, MAX_RICH_CHARS)}\n… truncated` : json;
+}
+
+/** Cheap check for a rich result; never stringify a result just to draw a row. */
+function hasResultContent(value: unknown, depth = 0): boolean {
+  if (value == null || depth > 3) return false;
+  if (typeof value === "string") return Boolean(value.trim());
+  if (Array.isArray(value)) return value.some((part) => hasResultContent(part, depth + 1));
+  const obj = asRecord(value);
+  if (!obj) return false;
+  if (obj.type === "image" || obj.type === "image_url") return false;
+  for (const key of ["content", "output", "stdout", "text", "message", "result", "diff", "patch"]) {
+    if (hasResultContent(obj[key], depth + 1)) return true;
+  }
+  return false;
+}
+
+/** A diff can be a dedicated field or simply the whole text of a patch tool. */
+function resultDiff(result: unknown, text: string): string | undefined {
+  const obj = asRecord(result);
+  for (const key of ["diff", "patch"]) {
+    const candidate = obj?.[key] ?? asRecord(obj?.details)?.[key];
+    if (typeof candidate === "string" && candidate.trim()) return stripTerminalSequences(candidate);
+  }
+  return /^(?:diff --git|@@ |--- |\+\+\+ )/m.test(text) ? text : undefined;
+}
+
+const MARKDOWN_HINT = /(?:^|\n)\s{0,3}(?:#{1,6}\s|[-*+]\s|>\s|\|.*\||```)/;
+
+function fenced(lang: string, text: string): string {
+  const clean = text.trimEnd();
+  return `${FENCE}${lang}\n${clean}\n${FENCE}`;
+}
+
+/** Build the markdown rendered inline when a result is expanded, lazily on first open. */
+export function richToolDetail(c: Call, cwd: string): RichDetail {
+  // A write's result only says it succeeded; the payload is still on the call arguments.
+  const raw = c.name === "write" && typeof c.args?.content === "string"
+    ? stripTerminalSequences(c.args.content)
+    : richText(c.result);
+  const truncated = raw.length > MAX_RICH_CHARS;
+  const text = truncated ? `${raw.slice(0, MAX_RICH_CHARS)}\n\n… truncated (${raw.length - MAX_RICH_CHARS} chars omitted)` : raw;
+  const diff = resultDiff(c.result, text);
+  const k = kindOf(c.name);
+  // A chained shell command is clipped in the row; the rendered detail must lead with the full line.
+  const command = k === "bash" && bashPreview(shortLabel(c.name, c.label, cwd)).clipped
+    ? `$ ${stripTerminalSequences(shortLabel(c.name, c.label, cwd))}\n`
+    : "";
+  if (diff) return { markdown: `${command}${fenced("diff", diff)}`, source: "diff" };
+  const lang = k === "bash" ? "bash"
+    : k === "read" || k === "edit"
+      ? getLanguageFromPath(String(c.args?.path ?? c.args?.file_path ?? c.label)) ?? "text"
+      : "text";
+  if ((k === "mcp" || k === "other") && MARKDOWN_HINT.test(text)) return { markdown: `${command}${text}`, source: "markdown" };
+  return { markdown: `${command}${fenced(lang, text)}`, source: "code" };
+}
+
+/** Legacy views have no timeline; put reasoning before actions instead of after them. */
+const fallbackEvents = (v: SegmentView): ViewEvent[] => [
+  ...v.thoughts.map((_, index): ViewEvent => ({ type: "thought", index })),
+  ...v.running.filter(isFolded).flatMap((t): ViewEvent[] => t.id ? [{ type: "call", id: t.id }] : []),
+  ...v.calls.filter(isFolded).flatMap((c): ViewEvent[] => c.id ? [{ type: "call", id: c.id }] : []),
+];
 
 /** The expanded bar has two levels: one row per action, then that action's output on demand. */
 export function formatActionRows(view: SegmentView, style: Style, cwd = ""): ActionRow[] {
@@ -448,23 +595,17 @@ export function formatActionRows(view: SegmentView, style: Style, cwd = ""): Act
     const thoughts = view.thoughts;
     const start = Math.max(0, thoughts.length - MAX_THOUGHTS);
     const settled = view.settled === true;
-    const thoughtRows = thoughts.slice(start).map((_, offset) => {
-      const index = start + offset;
-      // Thinking is not a tool call: a quiet rail keeps it distinct in the ledger.
-      return actionRow(
-        `thought:${index}`,
-        `  ${style.fg("dim", `│ ${style.italic(thoughtHead(thoughts[index] ?? ""))}`)}`,
-        undefined,
-        (thoughts[index] ?? "").includes("\n") ? () => thoughtDetail(thoughts, index, style) : undefined,
-        // A settled turn is immutable; a live one is read again each time detail is shown.
-        settled,
-      );
-    });
-    if (thoughts.length > MAX_THOUGHTS) {
-      thoughtRows.unshift(actionRow("thought:earlier", `  ${style.fg("dim", `│ … +${thoughts.length - MAX_THOUGHTS} earlier thoughts`)}`, undefined));
-    }
+    const shownCalls = view.calls.filter(isFolded);
+    const shownRunning = view.running.filter(isFolded);
+    // One aligned tag column for the whole ledger; long MCP names truncate to it.
+    const tagWidth = Math.min(
+      TAG_MAX,
+      Math.max(TAG_MIN, ...[...shownCalls, ...shownRunning].map((c) => visibleWidth(displayName(c.name)))),
+    );
     const callRow = (c: Call, done: boolean, fallback: string): ActionRow => {
-      const label = `  ${formatToolCall(c.name, c.label, cwd, style, Boolean(c.error || c.interrupted))}`;
+      const arg = shortLabel(c.name, c.label, cwd);
+      const preview = kindOf(c.name) === "bash" ? bashPreview(arg) : { text: arg, clipped: false };
+      const label = `  ${style.fg(c.error || c.interrupted ? "error" : "success", BULLET)} ${tagCell(c.name, tagWidth, style)}${preview.text ? `  ${preview.text}` : ""}`;
       const meta = !done
         ? style.fg("dim", "running…")
         : c.interrupted
@@ -474,20 +615,59 @@ export function formatActionRows(view: SegmentView, style: Style, cwd = ""): Act
             : typeof c.ms === "number"
               ? style.fg("dim", formatDuration(c.ms))
               : undefined;
-      // A running row has nothing to open: its state already sits in the meta column.
-      const openable = done && (c.result !== undefined || !c.error || Boolean(c.preview));
+      // A running row has nothing to open; a clipped command still has its full text to show.
+      const openable = done && (c.result !== undefined || !c.error || Boolean(c.preview) || preview.clipped);
       // Every live and persisted call carries its tool call id; only hand-built or pre-v3
       // calls fall back to their position, which is safe because those views are immutable.
       const key = c.id ? `call:${c.id}` : fallback;
-      return actionRow(key, label, meta, openable ? () => callDetail(c, style, cwd) : undefined);
+      return actionRow(key, label, meta, openable
+        ? () => cappedDetail(callDetail(c, style, cwd, preview.clipped), style)
+        : undefined, true, done && openable && hasResultContent(c.result) ? () => richToolDetail(c, cwd) : undefined);
     };
-    const callRows = view.calls.filter(isFolded).map((c, index) => callRow(c, true, `call#${index}`));
-    const runningRows = view.running.filter(isFolded).map((c, index) => callRow(c, false, `running#${index}`));
-    // Newest first: the latest step sits at the top, so a live turn needs no scroll.
-    const newestFirst = (groups: ActionRow[]): ActionRow[] => groups.slice().reverse();
-    if (runningRows.length) return [...newestFirst(runningRows), ...newestFirst(callRows), ...newestFirst(thoughtRows)];
-    if (view.thinkingActive) return [...newestFirst(thoughtRows), ...newestFirst(callRows)];
-    return [...newestFirst(callRows), ...newestFirst(thoughtRows)];
+
+    const rows: ActionRow[] = [];
+    // Adjacent thinking blocks collapse into one timeline row; tools stay between them.
+    let thinkingRun: number[] | undefined;
+    const flushThinking = (): void => {
+      if (!thinkingRun) return;
+      const indices = thinkingRun;
+      thinkingRun = undefined;
+      const latest = thoughts[indices.at(-1)!] ?? "";
+      const count = indices.length > 1 ? ` ${style.fg("dim", `×${indices.length}`)}` : "";
+      const label = `  ${style.fg("dim", "✻ ")}${style.italic(thoughtHead(latest))}${count}`;
+      const hasDetail = indices.some((i) => (thoughts[i] ?? "").includes("\n"));
+      rows.push(actionRow(
+        `thought:${indices[0]}`,
+        label,
+        undefined,
+        hasDetail ? () => cappedDetail(indices.flatMap((i) => thoughtDetail(thoughts, i, style)), style) : undefined,
+        settled,
+      ));
+    };
+
+    const callsById = new Map(shownCalls.filter((c) => c.id).map((c) => [c.id!, c]));
+    const runningById = new Map(shownRunning.filter((c) => c.id).map((c) => [c.id!, c as Call]));
+    const seen = new Set<string>();
+    for (const event of view.events ?? fallbackEvents(view)) {
+      if (event.type === "thought") {
+        if (event.index < start || event.index >= thoughts.length) continue;
+        if (thinkingRun) thinkingRun.push(event.index); else thinkingRun = [event.index];
+        continue;
+      }
+      flushThinking();
+      const call = callsById.get(event.id);
+      if (call) { rows.push(callRow(call, true, `call:${event.id}`)); seen.add(event.id); continue; }
+      const running = runningById.get(event.id);
+      if (running) { rows.push(callRow(running, false, `running:${event.id}`)); seen.add(event.id); }
+    }
+    flushThinking();
+    // Untracked calls (hand-built or pre-v3 views) still appear, after the known timeline.
+    shownCalls.forEach((c, i) => { if (!c.id || !seen.has(c.id)) rows.push(callRow(c, true, `call#${i}`)); });
+    shownRunning.forEach((c, i) => { if (!c.id || !seen.has(c.id)) rows.push(callRow(c as Call, false, `running#${i}`)); });
+    if (thoughts.length > MAX_THOUGHTS) {
+      rows.unshift(actionRow("thought:earlier", `  ${style.fg("dim", `✻ … +${thoughts.length - MAX_THOUGHTS} earlier thoughts`)}`, undefined));
+    }
+    return rows;
   });
 }
 

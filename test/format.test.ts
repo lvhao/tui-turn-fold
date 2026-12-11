@@ -11,6 +11,8 @@ import {
   formatTurnLine,
   pastVerbFor,
   presentVerbFor,
+  richToolDetail,
+  type Call,
   shortLabel,
   startsBlock,
   summaryParts,
@@ -135,7 +137,7 @@ describe("fold summary", () => {
       }),
       style,
     );
-    expect(line).toBe(`✻ ${pastVerbFor("t1")} for 4s · Thought for 4s, Read a.ts`);
+    expect(line).toBe(`✻ ${pastVerbFor("t1")} for 4s · Thought for 4s · Read a.ts`);
   });
 
   test("the live bar uses present tense and the running call", () => {
@@ -147,7 +149,21 @@ describe("fold summary", () => {
       }),
       style,
     );
-    expect(line).toBe(`✻ ${presentVerbFor("t1")}… (4s) · Reading b.ts`);
+    expect(line).toBe(`✻ ${presentVerbFor("t1")}… (4s) · 1 command`);
+  });
+
+  test("the caret rides next to the status, before the ledger", () => {
+    const line = formatTurnLine(
+      view({ id: "t1", durationMs: 4000, running: [{ name: "read", label: "b.ts", folded: true }] }),
+      style,
+      "▸",
+    );
+    expect(line).toContain(`(4s) ▸ · 1 command`);
+  });
+
+  test("a persisted summary still carries the caret", () => {
+    const line = formatTurnLine(view({ summary: "✻ Baked for 20s · done 2:10 PM" }), style, "▾");
+    expect(line).toBe("✻ Baked for 20s · done 2:10 PM ▾");
   });
 
   test("a failed single call says what was attempted", () => {
@@ -192,7 +208,7 @@ describe("fold summary", () => {
       }),
       style,
     );
-    expect(line).toBe(`✻ ${pastVerbFor("t1")} for 18s · 2 files updated, 3 commands, 1 failed · done 1:42 PM`);
+    expect(line).toBe(`✻ ${pastVerbFor("t1")} for 18s · 2 files updated · 3 commands · 1 failed · done 1:42 PM`);
   });
 
   test("action rows show thoughts and folded calls only", () => {
@@ -214,9 +230,64 @@ describe("fold summary", () => {
     );
     const lines = rows.flatMap((row) => [row.label, ...row.detail]);
     expect(lines.some((line) => line.includes("look"))).toBe(true);
-    expect(lines.some((line) => line.includes(`Read(a.ts)`))).toBe(true);
+    expect(lines.some((line) => line.includes("Read") && line.includes("a.ts"))).toBe(true);
     expect(lines.some((line) => line.includes("line1"))).toBe(true);
     expect(lines.some((line) => line.includes("Bash"))).toBe(false);
+  });
+
+  test("action rows align tool tags in one argument column", () => {
+    const rows = formatActionRows(
+      view({
+        calls: [
+          { name: "read", label: "src/a.ts", folded: true, ms: 120 },
+          { name: "bash", label: "npm test", folded: true, ms: 26 },
+        ],
+      }),
+      style,
+    );
+    // Chronological order, but both labels start their argument in the same column after the tag.
+    expect(rows[0]!.label).toBe(`  ${BULLET} Read  src/a.ts`);
+    expect(rows[1]!.label).toBe(`  ${BULLET} Bash  npm test`);
+  });
+
+  test("a chained command shows one clause on the row and the full line in detail", () => {
+    const rows = formatActionRows(
+      view({
+        calls: [{
+          name: "bash",
+          label: "wc -l a.ts && grep TODO b.ts",
+          folded: true,
+          ms: 26,
+          result: "606 a.ts",
+        }],
+      }),
+      style,
+    );
+    expect(rows[0]!.label).toContain("wc -l a.ts …");
+    expect(rows[0]!.label).not.toContain("grep");
+    expect(rows[0]!.detail[0]).toBe("  │ $ wc -l a.ts && grep TODO b.ts");
+    expect(rows[0]!.detail.join("\n")).toContain("606 a.ts");
+  });
+
+  test("detail hangs from a continuous spine, including tool output lines", () => {
+    const rows = formatActionRows(
+      view({ calls: [{ name: "read", label: "a.ts", result: "alpha\nbeta" }] }),
+      style,
+    );
+    expect(rows[0]!.detail).toEqual(["  │ Read 2 lines", "  │ alpha", "  │ beta"]);
+  });
+
+  test("reason labels break with centered dots, not commas", () => {
+    const line = formatTurnLine(view({
+      id: "t1", settled: true, durationMs: 20000, endedAt: 0,
+      calls: [
+        { name: "read", label: "a.ts" },
+        { name: "edit", label: "b.ts" },
+        { name: "bash", label: "npm test" },
+      ],
+    }), style);
+    expect(line).toContain(" · ");
+    expect(line).not.toMatch(/,\s/);
   });
 
   test("action rows render a multi-line thought as separate rows", () => {
@@ -227,72 +298,89 @@ describe("fold summary", () => {
     expect(lines[1]).toContain("step two");
   });
 
-  test("action rows put the newest step at the top", () => {
+  test("action rows follow the order steps happened", () => {
     const rows = formatActionRows(
       view({
         thoughts: ["older plan", "newer plan"],
         calls: [
-          { name: "read", label: "a.ts", folded: true, preview: "a" },
-          { name: "read", label: "b.ts", folded: true, preview: "b" },
+          { id: "a", name: "read", label: "a.ts", folded: true, preview: "a" },
+          { id: "b", name: "read", label: "b.ts", folded: true, preview: "b" },
         ],
+        // Thinking and tools alternate on one timeline, as they did in the session.
+        events: [{ type: "thought", index: 0 }, { type: "call", id: "a" }, { type: "thought", index: 1 }, { type: "call", id: "b" }],
       }),
       style,
     );
-    const reads = rows.filter((row) => row.label.includes("Read("));
-    expect(reads[0]!.label).toContain("b.ts");
-    expect(reads[1]!.label).toContain("a.ts");
+    const reads = rows.filter((row) => row.label.includes("Read"));
+    expect(reads[0]!.label).toContain("a.ts");
+    expect(reads[1]!.label).toContain("b.ts");
     const thoughts = rows.filter((row) => row.label.includes("plan"));
-    expect(thoughts[0]!.label).toContain("newer plan");
-    expect(thoughts[1]!.label).toContain("older plan");
+    expect(thoughts[0]!.label).toContain("older plan");
+    expect(thoughts[1]!.label).toContain("newer plan");
+  });
+
+  test("adjacent thinking blocks collapse into one ×N row", () => {
+    const rows = formatActionRows(view({ thoughts: ["first", "second", "third"] }), style);
+    expect(rows).toHaveLength(1);
+    expect(rows[0]!.label).toBe("  ✻ third ×3");
   });
 
   test("action rows keep a running tool above finished calls", () => {
     const rows = formatActionRows(
       view({
-        calls: [{ name: "read", label: "a.ts", folded: true, preview: "a" }],
-        running: [{ name: "bash", label: "npm test", folded: true }],
+        calls: [{ id: "a", name: "read", label: "a.ts", folded: true, preview: "a" }],
+        running: [{ id: "r", name: "bash", label: "npm test", folded: true }],
+        // The running tool happened first on the timeline.
+        events: [{ type: "call", id: "r" }, { type: "call", id: "a" }],
       }),
       style,
     );
-    const head = rows.findIndex((row) => row.label.includes("Bash("));
-    const call = rows.findIndex((row) => row.label.includes("Read("));
+    const read = rows.findIndex((row) => row.label.includes("Read"));
+    const head = rows.findIndex((row) => row.label.includes("Bash"));
     expect(head).toBeGreaterThanOrEqual(0);
-    expect(head).toBeLessThan(call);
+    expect(read).toBeGreaterThanOrEqual(0);
+    // The running tool's event comes first, so it leads the timeline.
+    expect(head).toBeLessThan(read);
   });
 
   test("lists one row per action, with detail held back for the second click", () => {
     const v = view({ calls: [{ name: "read", label: "a.ts", result: "one\ntwo\nthree" }], thoughts: ["plan"] });
     const rows = formatActionRows(v, style);
     expect(rows).toHaveLength(2);
-    expect(rows[0]!.detail.length).toBeGreaterThan(0);
-    expect(rows[0]!.detail.join("\n")).toContain("three");
-    expect(rows[1]!.label).toContain("plan");
-    expect(rows[1]!.detail).toEqual([]);
+    expect(rows[0]!.label).toContain("plan");
+    expect(rows[0]!.detail).toEqual([]);
+    expect(rows[1]!.label).toContain("Read");
+    expect(rows[1]!.detail.length).toBeGreaterThan(0);
+    expect(rows[1]!.detail.join("\n")).toContain("three");
   });
 
   test("the action ledger carries duration, failure and running state", () => {
     const rows = formatActionRows(view({
       calls: [
-        { name: "read", label: "a.ts", ms: 120 },
-        { name: "bash", label: "npm test", error: true, ms: 900 },
-        { name: "ls", label: "src" },
+        { id: "a", name: "read", label: "a.ts", ms: 120 },
+        { id: "b", name: "bash", label: "npm test", error: true, ms: 900 },
+        { id: "c", name: "ls", label: "src" },
       ],
-      running: [{ name: "grep", label: "TODO" }],
+      running: [{ id: "r", name: "grep", label: "TODO" }],
+      events: [
+        { type: "call", id: "r" }, { type: "call", id: "a" },
+        { type: "call", id: "b" }, { type: "call", id: "c" },
+      ],
     }), style);
     expect(rows[0]!.meta).toBe("running…");
-    expect(rows[1]!.meta).toBeUndefined();
+    expect(rows[1]!.meta).toBe("120ms");
     expect(rows[2]!.meta).toBe("failed");
-    expect(rows[3]!.meta).toBe("120ms");
+    expect(rows[3]!.meta).toBeUndefined();
   });
 
-  test("two running tools keep their own meta and newest-first order", () => {
+  test("two running tools keep their own meta and ledger order", () => {
     const rows = formatActionRows(view({
       running: [{ name: "bash", label: "npm test" }, { name: "grep", label: "TODO" }],
     }), style);
     expect(rows).toHaveLength(2);
     expect(rows.map((row) => row.meta)).toEqual(["running…", "running…"]);
-    expect(rows[0]!.label).toContain("TODO");
-    expect(rows[1]!.label).toContain("npm test");
+    expect(rows[0]!.label).toContain("npm test");
+    expect(rows[1]!.label).toContain("TODO");
   });
 
   test("a running row has nothing to open", () => {
@@ -326,19 +414,19 @@ describe("fold summary", () => {
   test("thinking keeps its own rail on every line", () => {
     const rows = formatActionRows(view({ thoughts: ["plan\nstep two\n\nstep four"] }), style);
     expect(rows).toHaveLength(1);
-    expect(rows[0]!.label).toBe("  │ plan");
+    expect(rows[0]!.label).toBe("  ✻ plan");
     expect(rows[0]!.detail).toEqual(["  │ step two", "", "  │ step four"]);
   });
 
   test("a single-line thought has nothing to open", () => {
     const rows = formatActionRows(view({ thoughts: ["only line"] }), style);
-    expect(rows[0]!.label).toBe("  │ only line");
+    expect(rows[0]!.label).toBe("  ✻ only line");
     expect(rows[0]!.detail).toEqual([]);
   });
 
   test("strips terminal escapes and hyperlinks from thinking", () => {
     const rows = formatActionRows(view({
-      thoughts: ["\u001b[2Jplan \u001b[31mred\u001b[0m", "line\u001b]8;;https://evil.example\u001b\\click\u001b]8;;\u001b\\"],
+      thoughts: ["\u001b[2Jplan \u001b[31mred\u001b[0m\nline\u001b]8;;https://evil.example\u001b\\click\u001b]8;;\u001b\\"],
     }), style);
     const output = rows.flatMap((row) => [row.label, ...row.detail]).join("\n");
     expect(output).not.toContain("\u001b");
@@ -387,7 +475,7 @@ describe("fold summary", () => {
       }],
     }), style);
     expect(rows[0]!.meta).toBe("failed");
-    expect(rows[0]!.detail[0]).toBe(`  ${R}boom`);
+    expect(rows[0]!.detail[0]).toBe("  │ boom");
     expect(rows[0]!.detail.join("\n")).not.toContain("failed");
   });
 
@@ -396,7 +484,7 @@ describe("fold summary", () => {
       calls: [{ name: "bash", label: "npm test", error: true, ms: 900, preview: "boom" }],
     }), style);
     expect(rows[0]!.meta).toBe("failed");
-    expect(rows[0]!.detail).toEqual([`  ${R}boom`]);
+    expect(rows[0]!.detail).toEqual(["  │ boom"]);
   });
 
   test("caps the thinking an expanded bar prints", () => {
@@ -407,9 +495,8 @@ describe("fold summary", () => {
       style,
     );
     const lines = rows.flatMap((row) => [row.label, ...row.detail]);
-    // The newest blocks are kept; the older ones collapse into one marker.
-    expect(lines.some((l) => l.includes("… +3 earlier thoughts"))).toBe(true);
-    expect(lines.some((l) => l.includes("… +5 lines"))).toBe(true);
+    expect(lines.some((l) => l.includes("×12"))).toBe(true);
+    expect(lines.some((l) => l.includes("… +35 lines"))).toBe(true);
     expect(lines.some((l) => l.includes("x".repeat(299)))).toBe(true);
     expect(lines.every((l) => l.startsWith("  ") && l.length < 400)).toBe(true);
   });
@@ -480,15 +567,39 @@ describe("fold summary", () => {
     expect(formatTurnLine(v, style)).toContain("2 files read");
   });
 
-  test("action rows follow a thinking flip without waiting for a new view", () => {
+  test("action rows keep chronological order when thinking flips", () => {
     const v = view({
       thinkingActive: true,
       thoughts: ["plan"],
-      calls: [{ name: "read", label: "a.ts", preview: "a" }],
+      calls: [{ id: "a", name: "read", label: "a.ts", preview: "a" }],
+      events: [{ type: "thought", index: 0 }, { type: "call", id: "a" }],
     });
-    expect(formatActionRows(v, style)[0]!.label).toContain("plan");
+    const labels = (): string[] => formatActionRows(v, style).map((row) => row.label);
+    expect(labels()[0]).toContain("plan");
+    expect(labels()[1]).toContain("Read");
     v.thinkingActive = false;
-    expect(formatActionRows(v, style)[0]!.label).toContain("Read(");
+    expect(labels()[0]).toContain("plan");
+    expect(labels()[1]).toContain("Read");
+  });
+
+  test("a streaming thought becomes openable when it gains detail lines", () => {
+    const v = view({ thoughts: ["Let me check the project structure"] });
+    const before = formatActionRows(v, style);
+    expect(before[0]!.hasDetail).toBe(false);
+    v.thoughts[0] += "\nI will inspect the src files.";
+    const after = formatActionRows(v, style);
+    expect(after[0]!.hasDetail).toBe(true);
+    expect(after[0]!.detail.join("\n")).toContain("I will inspect the src files.");
+  });
+
+  test("expanded detail stops after five lines", () => {
+    const rows = formatActionRows(
+      view({ calls: [{ name: "read", label: "a.ts", result: Array.from({ length: 9 }, (_, i) => `line ${i}`).join("\n") }] }),
+      style,
+    );
+    expect(rows[0]!.detail).toHaveLength(6);
+    expect(rows[0]!.detail[4]).toContain("line 3");
+    expect(rows[0]!.detail[5]).toContain("… +5 lines");
   });
 
   test("a live thought detail re-reads the tail that arrived after the row was built", () => {
@@ -702,6 +813,90 @@ describe("tool rows", () => {
     });
     expect(lines[0]).toBe(`${R}boom`);
     expect(lines[1]).toBe(`     stack`);
+  });
+});
+
+describe("rich tool detail", () => {
+  const call = (name: string, label: string, result: unknown): Call => ({ name, label, result });
+
+  test("uses a diff fence for patch results", () => {
+    const detail = richToolDetail(call("apply_patch", "patch", {
+      details: { diff: "--- a/x\n+++ b/x\n@@ -1 +1 @@\n-old\n+new" },
+    }), "/repo");
+    expect(detail.source).toBe("diff");
+    expect(detail.markdown.startsWith("````diff\n")).toBe(true);
+    expect(detail.markdown).toContain("+new");
+  });
+
+  test("fences bash stdout and infers language from the read path", () => {
+    const bash = richToolDetail(call("bash", "wc -l", { stdout: "3 files" }), "/repo");
+    expect(bash.source).toBe("code");
+    expect(bash.markdown.startsWith("````bash\n")).toBe(true);
+    const read = richToolDetail(call("read", "/repo/src/a.ts", { content: "export const a = 1;" }), "/repo");
+    expect(read.markdown.startsWith("````typescript\n")).toBe(true);
+  });
+
+  test("reads Pi's content blocks as plain text", () => {
+    const detail = richToolDetail(call("read", "/repo/a.ts", {
+      content: [{ type: "text", text: "line 1\nline 2" }],
+    }), "/repo");
+    expect(detail.markdown).toContain("line 1\nline 2");
+    expect(detail.markdown).not.toContain('"content"');
+  });
+
+  test("keeps written code fenced instead of interpreting it as Markdown", () => {
+    const detail = richToolDetail(call("write", "/repo/a.py", "# comment\nprint(1)"), "/repo");
+    expect(detail.source).toBe("code");
+    expect(detail.markdown.startsWith("````python\n")).toBe(true);
+  });
+
+  test("strips terminal escapes before rendering tool text", () => {
+    const detail = richToolDetail(call("bash", "echo", { stdout: "\u001b[31mred\u001b[0m\n\u001b]8;;https://example.test\u0007link\u001b]8;;\u0007" }), "/repo");
+    expect(detail.markdown).not.toContain("\u001b");
+    expect(detail.markdown).toContain("red");
+    expect(detail.markdown).toContain("link");
+  });
+
+  test("renders the written content, not the success receipt", () => {
+    const detail = richToolDetail({
+      name: "write", label: "/repo/a.py", args: { path: "/repo/a.py", content: "print(1)" },
+      result: { content: [{ type: "text", text: "Successfully wrote to /repo/a.py" }] },
+    }, "/repo");
+    expect(detail.markdown).toContain("print(1)");
+    expect(detail.markdown).toContain("````python");
+    expect(detail.markdown).not.toContain("Successfully wrote");
+  });
+
+  test("strips terminal escapes from diff fields", () => {
+    const detail = richToolDetail(call("apply_patch", "patch", {
+      details: { diff: "\u001b[31m--- a/x\u001b[0m\n+++ b/x\n@@ -1 +1 @@\n-old\n+new" },
+    }), "/repo");
+    expect(detail.markdown).not.toContain("\u001b");
+    expect(detail.markdown).toContain("+new");
+  });
+
+  test("leads with the full command when the row clipped a chain", () => {
+    const detail = richToolDetail(call("bash", "wc -l src/*.ts test/*.ts && echo done", { stdout: "3440 total" }), "/repo");
+    expect(detail.markdown.startsWith("$ wc -l src/*.ts test/*.ts && echo done\n")).toBe(true);
+    expect(detail.markdown).toContain("3440 total");
+  });
+
+  test("caps oversized results", () => {
+    const detail = richToolDetail(call("bash", "cat big.log", { stdout: "x".repeat(40_100) }), "/repo");
+    expect(detail.markdown).toContain("truncated (100 chars omitted)");
+    expect(detail.markdown.length).toBeLessThan(40_200);
+  });
+  test("does not render rich detail for an empty result", () => {
+    const view: SegmentView = {
+      id: "t", calls: [{ id: "a", name: "bash", label: "cmd", folded: true, result: undefined }],
+      thoughts: [], thinkingMs: 0, durationMs: 0, live: false, thinkingActive: false, thinkingSegmentMs: 0,
+      running: [], settled: true,
+    };
+    expect(formatActionRows(view, style).map((row) => row.hasRich)).toEqual([false]);
+    const image: SegmentView = { ...view, calls: [{ id: "i", name: "read", label: "a.png", folded: true, result: { content: [{ type: "image", data: "AAAA", mimeType: "image/png" }] } }] };
+    expect(formatActionRows(image, style).map((row) => row.hasRich)).toEqual([false]);
+    const empty: SegmentView = { ...view, calls: [{ id: "e", name: "read", label: "empty", folded: true, result: { details: {} } }] };
+    expect(formatActionRows(empty, style).map((row) => row.hasRich)).toEqual([false]);
   });
 });
 
