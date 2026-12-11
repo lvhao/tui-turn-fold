@@ -79,6 +79,8 @@ const PAD = "     ";
 const foldPrefix = (s: Style): string => `  ${s.fg("dim", "⎿ \u00a0")}`;
 /** The expanded ledger's tool column: aligned names, a two-space gutter, then the argument. */
 const TAG_MIN = 4, TAG_MAX = 10;
+/** `Thinking ×12` is the widest thought tag. */
+const THOUGHT_TAG = 12;
 /** Where an action row's disclosure caret goes; the entry swaps it for ▸/▾ or a blank. */
 export const CARET_SLOT = "\u0001";
 /** Shell labels longer than this move their command into the row's detail. */
@@ -621,9 +623,9 @@ export function formatActionRows(view: SegmentView, style: Style, cwd = ""): Act
     const shownCalls = view.calls.filter(isFolded);
     const shownRunning = view.running.filter(isFolded);
     // One aligned tag column for the whole ledger; long MCP names truncate to it.
-    const tagWidth = Math.min(
-      TAG_MAX,
-      Math.max(TAG_MIN, thoughts.length ? "Thinking".length : 0, ...[...shownCalls, ...shownRunning].map((c) => visibleWidth(displayName(c.name)))),
+    const tagWidth = Math.max(
+      thoughts.length ? THOUGHT_TAG : 0,
+      Math.min(TAG_MAX, Math.max(TAG_MIN, ...[...shownCalls, ...shownRunning].map((c) => visibleWidth(displayName(c.name))))),
     );
     const callRow = (c: Call, done: boolean, fallback: string): ActionRow => {
       const arg = shortLabel(c.name, c.label, cwd);
@@ -655,10 +657,11 @@ export function formatActionRows(view: SegmentView, style: Style, cwd = ""): Act
       const indices = thinkingRun;
       thinkingRun = undefined;
       const latest = thoughts[indices.at(-1)!] ?? "";
-      // The tag column is shared with tools; `×N` fills the cell before the text.
-      const count = style.fg("dim", (indices.length > 1 ? `×${indices.length}` : "").padEnd(3));
-      const tag = style.bold(style.fg("accent", "Thinking".padEnd(tagWidth)));
-      const label = `  ${style.fg("dim", "○")} ${CARET_SLOT} ${tag}  ${count} ${style.italic(thoughtHead(latest))}`;
+      // Thinking shares the tag column with tools, so its text starts where a command starts;
+      // `×N` hangs off the tag. The tag is dim: thoughts recede, tool names carry the weight.
+      const tag = `${style.fg("dim", "Thinking")}${indices.length > 1 ? ` ${style.fg("dim", `×${indices.length}`)}` : ""}`;
+      const pad = " ".repeat(Math.max(0, tagWidth - visibleWidth(tag)));
+      const label = `  ${style.fg("dim", "○")} ${CARET_SLOT} ${tag}${pad}  ${style.fg("dim", style.italic(thoughtHead(latest)))}`;
       const hasDetail = indices.some((i) => (thoughts[i] ?? "").includes("\n"));
       const thought = actionRow(
         `thought:${indices[0]}`,

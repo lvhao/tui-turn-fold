@@ -323,7 +323,7 @@ describe("fold summary", () => {
   test("adjacent thinking blocks collapse into one ×N row", () => {
     const rows = formatActionRows(view({ thoughts: ["first", "second", "third"] }), style);
     expect(rows).toHaveLength(1);
-    expect(rows[0]!.label).toBe(`  ○ ${CARET_SLOT} Thinking  ×3  third`);
+    expect(rows[0]!.label).toBe(`  ○ ${CARET_SLOT} Thinking ×3   third`);
   });
 
   test("action rows keep a running tool above finished calls", () => {
